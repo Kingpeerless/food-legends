@@ -75,3 +75,14 @@ A successful response includes `verified: true` only when the simulator derives 
 - A verification response is not yet an NFT claim credential. Do not mint an NFT or grant a permanent achievement from it until the contract's exact issuer-signature domain, wallet/nonce rules, and claim function have been checked against the deployed verifier.
 
 The challenge ledger makes each successful challenge single-use. Contract claim authorization remains a separate step and must use the existing verifier contract's canonical EIP-712 domain and replay protection.
+
+
+## In-game challenge flow
+
+1. Connect an EOA wallet on X Layer and request a signed Giant Barbell challenge.
+2. Choose START GIANT BARBELL CHALLENGE. The game starts a dedicated one-room arena and locks the run to Burger, Standard, no upgrades and Arcade difficulty.
+3. The game records one move/jump/fire input frame per fixed 60 Hz simulation tick. Mouse aiming and special blasts are disabled in this mode because they are not part of the server replay format.
+4. When the Giant Barbell is defeated, the game submits the recorded frames, signed challenge token and EIP-191 wallet signature to POST /api/boss-challenge-verify.
+5. The wallet control displays the server verdict. A failed run can be retried while the challenge remains valid; a verified win consumes the challenge.
+
+The dedicated run is deliberately separate from campaign progression. It does not grant campaign achievements or claim an NFT. The server result is the verification authority; local victory UI alone is not proof.

@@ -1,0 +1,50 @@
+:root {
+  color-scheme: dark;
+  font-family: Arial, sans-serif;
+  background: #1b1423;
+  color: #fff0d2;
+  font-synthesis: none;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input { font: inherit; }
+
+.visual-lab {
+  width: min(100% - 32px, 1080px);
+  margin: 0 auto;
+  padding: clamp(24px, 5vw, 56px) 0;
+}
+.visual-lab__header { max-width: 760px; margin-bottom: 24px; }
+.visual-lab__eyebrow { margin: 0 0 8px; color: #f4be65; font-size: 12px; font-weight: 900; letter-spacing: .14em; }
+.visual-lab h1 { margin: 0; color: #ffd16e; font-size: clamp(32px, 6vw, 58px); line-height: .98; }
+.visual-lab__description { max-width: 62ch; color: #d7c5d3; line-height: 1.55; }
+.visual-lab__stage, .visual-lab__scenarios { border: 1px solid #61445f; border-radius: 12px; background: #2b2034; }
+.visual-lab__stage { padding: 12px; }
+.visual-lab__canvas-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 7px; background: #35253f; container-type: size; }
+.visual-lab__canvas { position: absolute; inset: 0; }
+.visual-lab__canvas canvas { display: block; width: 100%; height: 100%; }
+.visual-lab__status { margin: 10px 2px 0; color: #9fe7c9; font-size: 13px; }
+.visual-lab__scenarios { margin-top: 16px; padding: 16px 20px; }
+.visual-lab__scenarios h2 { margin: 0 0 8px; font-size: 17px; }
+.visual-lab__scenarios ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px 24px; padding-left: 20px; color: #e4d5e2; }
+.visual-lab__scenarios p { margin: 12px 0 0; color: #c8b5c6; font-size: 13px; }
+.visual-lab__scenario-tabs, .visual-lab__controls, .visual-lab__variants { display: flex; flex-wrap: wrap; gap: 8px; }
+.visual-lab__scenario-tabs { margin: 18px 0 12px; }
+.visual-lab__controls { margin-top: 12px; align-items: center; }
+.visual-lab__scenario-tabs button, .visual-lab__controls button { min-height: 38px; padding: 7px 12px; border: 1px solid #76566d; border-radius: 6px; background: #382941; color: #fff0d2; font-weight: 800; cursor: pointer; }
+.visual-lab__scenario-tabs button[aria-pressed="true"], .visual-lab__variants button[aria-pressed="true"] { background: #ffd66b; border-color: #ffe6a0; color: #2c2036; }
+.visual-lab__stage { position: relative; }
+.visual-lab__hud { position: absolute; inset: 0; pointer-events: none; font-family: Arial, Helvetica, sans-serif; font-weight: 800; }
+.visual-lab__hud .cue, .visual-lab__hud .boss-hud { position: absolute; left: 50%; translate: -50% 0; text-align: center; white-space: nowrap; }
+.visual-lab__hud .cue { top: 15.6cqh; border: 2px solid #65475c; background: #32223ce8; color: #ffe29a; padding: .5cqw 1.45cqw; border-radius: 6px; font-size: max(8px, 1.13cqw); letter-spacing: .13em; }
+.visual-lab__hud .boss-hud { top: 23.2cqh; width: 49cqw; background: #382744; color: #fff0c9; padding: .55cqw .85cqw .65cqw; border: 2px solid #6d4763; box-shadow: 0 3px #2c20366b; border-radius: 8px; }
+.visual-lab__hud .boss-hud > div:first-child { display: flex; justify-content: space-between; align-items: center; margin-bottom: .33cqw; font-size: max(8px, 1.08cqw); letter-spacing: .08em; }
+.visual-lab__hud .boss-hud span { color: #ffd26e; }
+.visual-lab__hud .boss-track { height: max(6px, 1.06cqw); border-radius: 30px; overflow: hidden; background: #180f24; border: 1px solid #7a526e; }
+.visual-lab__hud .boss-track i { display: block; width: 100%; height: 100%; border-radius: inherit; transform-origin: left center; background: linear-gradient(180deg, #ffb587 0 35%, #ed6a76 36% 100%); transition: transform .14s ease-out; }
+.visual-lab__hud .guard-label { margin-top: .4cqw; text-align: center; color: #a4e4bf; font-size: max(8px, .81cqw); letter-spacing: .11em; font-weight: 900; }
+.visual-lab__hud .guard-label.guard-on { color: #ffd98e; }
+.visual-lab__hud .visual-lab__power-badge { position: absolute; top: 8%; right: 3%; padding: .55cqw 1cqw; border: 2px solid #efbd5e; border-radius: 6px; background: #32223ce8; color: #ffe29a; font-size: max(8px, 1cqw); letter-spacing: .1em; }
+.visual-lab__disclaimer { margin: 12px 2px; color: #c8b5c6; font-size: 12px; }
+@container (max-width: 600px) { .visual-lab__scenario-tabs button, .visual-lab__controls button { min-height: 34px; padding: 6px 9px; font-size: 12px; } }

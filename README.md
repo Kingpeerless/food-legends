@@ -1,63 +1,62 @@
-# Pixi.js + React + RundotGameAPI Template
+# JUNK FOOD WORLD — Food Legends
 
-Start a RUN.game-ready 2D game in minutes. This repo wires up Pixi.js v8, React 19, Tailwind CSS v4, TypeScript, Vite, and the RundotGameAPI SDK so you can focus on vibes, not setup. For more information, see the [RUN.game developer docs](https://series-1.gitbook.io/rundot-docs).
+JUNK FOOD WORLD is a 2D action game built with PixiJS, React, TypeScript and Vite, and integrated with the RUNdot Game SDK. Players fight through a campaign or try to survive increasingly difficult enemy waves.
 
-## What You Need
+## Game modes
 
-- Node.js 18 or newer and npm
-- The [RUN.game CLI](https://github.com/series-ai/rundot-cli-releases)
-  - macOS/Linux: `curl -fsSL https://github.com/series-ai/rundot-cli-releases/releases/latest/download/install.sh | bash`
-  - Windows: `irm https://github.com/series-ai/rundot-cli-releases/releases/latest/download/install.ps1 | iex`
-  - Verify with `rundot --help`
+- **Campaign:** Play the chapter-based story, choose an unlocked hero and difficulty, fight through zones and bosses, and earn in-game score, Food Coins and progression. Campaign progress and achievements are saved locally through the game's progress layer.
+- **Survival:** Start an endless wave run using the existing movement and combat systems. Waves grow more difficult; the run ends when the player is defeated. Survival results include score, wave, enemies defeated and duration. When hosted by RUNdot, the game requests a score token and submits the result to the configured global all-time Survival leaderboard. The RUN host controls score acceptance; this client does not provide deterministic replay verification or claim scores are tamper-proof. Outside the RUN host, leaderboard calls may be unavailable while gameplay remains playable.
 
-## Get Up and Running
+## Food Legends and achievements
 
-```bash
-npm install
-npm install @series-inc/rundot-game-sdk@latest # optional - grab the latest version of the RUN.game SDK
-rundot login
-rundot init --name <name> --description <description> --build-path dist --orientation Portrait
-npm run dev            # opens the template at http://localhost:5173
+The Food Legends gallery displays in-game achievement progress, including Flawless Fighter (defeat a main boss without taking damage during that boss encounter). Achievement records are game progress only. **NFT claiming is not currently available in the game.** The gallery does not submit a contract transaction or request an achievement attestation.
+
+## Wallet connection
+
+The HUD includes an optional injected EVM wallet connection control. It supports provider discovery through EIP-1193 and EIP-6963 where available, shows the connected address, and detects/switches to X Layer Mainnet (chain ID `196`, currency OKB). Connection state is separate from game achievements. The game does not request signatures or transactions as part of connecting, and wallet connection does not prove achievement eligibility or enable collectible claims.
+
+## Requirements and local development
+
+- Node.js 18 or newer and npm.
+
+Install the locked dependencies and start Vite:
+
+```sh
+npm ci
+npm run dev
 ```
 
-You should see: black cover → loading bar 0→100% → a bouncing sprite with a HUD counter, straight away. The game opens on gameplay, not a menu: games that do retain far better (see the `rundot-ftue-onboarding` skill). That demo scene is yours to replace.
+Open the local URL printed by Vite (typically `http://localhost:5173`). The application initializes the RUNdot SDK when hosted; local browser play can continue without RUN host services, but leaderboard features may be unavailable.
 
-When it feels ready:
+Build the production bundle and serve it locally for a preview:
 
-```bash
+```sh
 npm run build
-rundot deploy          # or: npm run deploy
+npm run preview
 ```
 
-Before your first deploy, replace `public/thumbnail.jpg` with real game art — **exactly 512×512, JPG**. It's your game's tile on the Explore page; `rundot deploy` rejects wrong dimensions and known placeholder thumbnails.
+`npm run deploy` builds and invokes the RUNdot deployment CLI. Deployment is intentionally not performed by these instructions; configure the RUN platform project and review its deployment requirements before using it.
 
-## Where Things Live
+## Project layout
 
-```
-index.html               // locked mobile viewport + boot cover (anti-black-screen safety net)
-src/main.tsx             // entry point — the boot sequence, in the order that matters
-src/sdk/runSdk.ts        // SDK init (never throws) + lifecycle registration
-src/state/store.ts       // tiny external store bridging game code <-> React
-src/assets/manifest.ts   // asset list: critical (awaited) / deferred (background)
-src/assets/preload.ts    // warmAssets() via Pixi Assets bundles
-src/game/pixiApp.ts      // Pixi Application factory (DPR cap, transparent canvas)
-src/game/stage.ts        // design-resolution stage — position in design units, not pixels
-src/game/GameCanvas.tsx  // React <-> Pixi boundary; StrictMode-safe mount/destroy
-src/game/demoScene.ts    // throwaway demo scene — replace with your game
-src/ui/                  // React screens: App (phase router), LoadingScreen, MainMenu, Hud
-src/styles/app.css       // Tailwind import, @theme palette, device-frame CSS
-public/                  // small static assets that ship with the app
-public/cdn-assets/       // large assets deployed to the CDN (see its README)
-game.config.json         // generated by rundot init — do not edit manually
+```text
+src/main.tsx                 App boot, progress loading and RUN lifecycle hooks
+src/game/cityScene.ts        Pixi game scene, campaign and Survival gameplay
+src/game/campaign.ts         Chapter and campaign content
+src/game/arsenal.ts          Heroes, weapons and upgrades
+src/game/survivalLeaderboard.ts  RUNdot Survival score-token and leaderboard calls
+src/state/store.ts           Runtime game state
+src/state/progress.ts        Game progress persistence
+src/state/achievements.ts    In-game achievement definitions and recording
+src/ui/Hud.tsx               Game HUD, mode controls and results
+src/ui/WalletConnect.tsx     Optional injected-wallet connection UI
+src/ui/CollectiblesGallery.tsx In-game Food Legends achievement gallery
+rundot/leaderboard.config.json  Survival leaderboard configuration
 ```
 
-## RUN.game Tips
+The Survival leaderboard is configured for the `survival` mode and the all-time period. RUN platform-side setup and host availability are required to verify live score-token and leaderboard behavior. Scores are not evidence for on-chain rewards.
 
-- Use `RundotGameAPI.log()` for debug messages so they show up inside the RUN.game host.
-- Need storage, ads, haptics, or CDN helpers? The [RundotGameAPI docs](https://series-1.gitbook.io/rundot-docs) walk through every API with examples.
+## SDK and platform documentation
 
-## Need More Guidance?
-
-- SDK + platform docs: <https://series-1.gitbook.io/rundot-docs>
-- CLI help: `rundot --help`
-- Jump into `src/game/demoScene.ts` to start remixing. Have fun ⚡️
+- [RUNdot developer documentation](https://series-1.gitbook.io/rundot-docs)
+- Installed SDK version: `@series-inc/rundot-game-sdk` `5.34.0` (see `package.json`).

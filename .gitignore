@@ -10,3 +10,10 @@ Thumbs.db
 coverage/
 rundot/docs/
 .rundot-docs/
+
+# Local credentials and development tools
+.aws/
+.agents/
+.codex/
+.impeccable/
+.vercel/

@@ -82,9 +82,9 @@ async function boot() {
     //    server time refresh, notification re-arming, subscription status
     //    refresh. None of it should block or throw into this function.
     if (sdkReady()) {
+        event('game_loaded');
         try {
-            RundotGameAPI.analytics.recordCustomEvent('game_loaded');
-            RundotGameAPI.analytics.trackFunnelStep(1, 'game_loaded', 'boot', 1);
+            void RundotGameAPI.analytics.trackFunnelStep(1, 'game_loaded', 'boot', 1).catch(() => {});
         } catch (err) {
             console.warn('[Main] boot analytics failed', err);
         }

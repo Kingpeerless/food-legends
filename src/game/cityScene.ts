@@ -1,7 +1,7 @@
 import { Container, Graphics, Rectangle, Text, type Application, type FederatedPointerEvent, type Ticker } from 'pixi.js';
 import type { Stage } from './stage.ts';
 import { W,H,FLOOR,INK,box,oval,poly,line,skyline,scenery,citySurfaces,makeBurger,monster,miniBurger,type Mob } from './cityArt.ts';
-import { store } from '../state/store.ts';
+import { store, type AppState } from '../state/store.ts';
 import { flushProgress, progressChanged } from '../state/progress.ts';
 import { pizzaSlice, makePizza } from './pizzaArt.ts';
 import { event } from '../sdk/runSdk.ts';
@@ -9,11 +9,16 @@ import { chapters, dispatches, objectives, radioBoss, warnings, type Attack } fr
 import { difficulty, heroes } from './options.ts';
 import { fry, makeFries } from './friesArt.ts';
 import { createMusic } from './music.ts';
-import { fireDelay, powerBonus, reachBonus, weapons, type Weapon } from './arsenal.ts';
+import { fireDelay, reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { bossTiming } from './bossTiming.ts';
+import { bossDamage, enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
+import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
+import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
+import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
+import { requestSurvivalScoreToken, submitSurvivalScore } from './survivalLeaderboard.ts';
 
-export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop';
+export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop'|'survival';
 let receiver: ((action:Action, down:boolean, source:string)=>void)|undefined;
 export const control = (action:Action, down=true, source='hud') => receiver?.(action,down,source);
 const binds: Record<string,Action>={ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right',ArrowUp:'jump',KeyW:'jump',Space:'jump',ArrowDown:'drop',KeyS:'drop',KeyJ:'fire',KeyX:'fire',KeyF:'auto',KeyE:'blast',Enter:'start',Escape:'pause',KeyP:'pause',KeyM:'mute'};
@@ -24,7 +29,7 @@ type Enemy = ReturnType<typeof monster> & {type:Mob,x:number,y:number,hp:number,
 type Shot={g:Graphics,x:number,y:number,dx:number,dy:number,ttl:number,damage:number,r:number,enemy:boolean,life:number,weapon:Weapon,hits?:Set<Enemy>};
 type DropKind='coin'|'double'|'rapid'|'health'|'shield';
 type Drop={root:Container,x:number,y:number,dx:number,dy:number,age:number,kind:DropKind};
-type Puff={g:Container,x:number,y:number,dx:number,dy:number,life:number,max:number,spin:number,ring?:boolean};
+type Puff=FeedbackParticle;
 const clamp=(x:number,a:number,b:number)=>Math.max(a,Math.min(b,x));
 const tint={coin:0xffcd54,double:0xff916e,rapid:0xffdf62,health:0xfa7791,shield:0x70ead0};
 const powers={double:'DOUBLE DAMAGE',rapid:'RAPID FIRE',health:'+32 HEALTH',shield:'SHIELD UP'};
@@ -48,7 +53,7 @@ export function createCityScene(app:Application,stage:Stage){
  const attack=(pattern:number)=>attacks()[pattern];
  root.eventMode='static';root.hitArea=new Rectangle(0,0,W,H);
  const burger=makeBurger(), pizza=makePizza(), fries=makeFries(), shadow=new Graphics(), shieldArt=new Graphics();oval(shadow,0,1,37,7,0x392b44);shadow.alpha=.5;
- oval(shieldArt,0,-43,49,50,0x7de2df);shieldArt.alpha=.55;shieldArt.circle(0,-43,49).stroke({color:0xd5fff2,width:3});
+ drawShieldVisual(shieldArt);
  actors.addChild(shadow,burger.root,pizza.root,fries.root);
  const gateText=new Text({text:'GO  →',style:{fontFamily:'Arial',fontWeight:'900',fontSize:18,fill:0xffe191,letterSpacing:2,stroke:{color:INK,width:5}}});gateText.anchor.set(.5);world.addChild(gateText);
  const cache=new Container(), cacheArt=new Graphics(), cacheLabel=new Text({text:'',style:{fontFamily:'Arial',fontWeight:'900',fontSize:15,fill:0xffe4a7,stroke:{color:INK,width:5}}});
@@ -64,7 +69,7 @@ export function createCityScene(app:Application,stage:Stage){
  function clearPerch(){landed=undefined;airJump=true;coyote=0;fallThrough=undefined;}
  function prepareStashes(){
   for(const {g} of stashes)g.destroy();stashes=[];
-  if(chapterIndex!==0)return;
+  if(chapterIndex!==0||store.get().gameMode==='survival')return;
   for(let i=0;i<miniZone();i++){
    const r=routes[i], roof=citySurfaces.find(s=>s.roof&&s.left>r.left+134&&s.right<r.right-50);if(!roof)continue;
    const px=(roof.left+roof.right)/2, py=roof.y-33, g=new Graphics();
@@ -77,14 +82,18 @@ export function createCityScene(app:Application,stage:Stage){
  world.addChildAt(meteorTarget,2);
  let meteor: {g:Graphics,x:number,t:number,powered:boolean,storm?:Graphics[]}|undefined;
  function clearMeteor(){meteor?.g.destroy();meteor?.storm?.forEach(piece=>piece.destroy());meteor=undefined;meteorTarget.clear();}
- let plateMarks:number[]=[], bossPhase=0, kills=0, victoryTimer=0;
+ let plateMarks:number[]=[], bossPhase=0, kills=0, victoryTimer=0, bossEncounterActive=false, bossEncounterTookDamage=false;
  world.addChildAt(danger,2);projectiles.addChild(trails);
  const held=new Map<string,Action>();let aim:{x:number,y:number}|undefined;
  let clock=0,camera=0,x=238,y=FLOOR,vy=0,facing=1,vx=0,fireCd=0,recoil=0,invul=0,dtDouble=0,dtRapid=0,dtShield=0,shake=0,zone=0,spawned=0,spawnTimer=0,cleared=false,cueTimer=0,grounded=true,jumpBuffer=0,shotLogged=false;
+ let survivalWave=0,survivalScore=0,survivalKills=0,survivalDurationShown=-1,survivalWaveSize=0,survivalRunSerial=0;
+ type SurvivalSession={id:number;token:Promise<string|null>;submissionStarted:boolean};
+ let survivalSession:SurvivalSession|undefined;
  let fireBuffer=0, frenzy=0, radioTimer=0;
  const music=createMusic();
  const rule=()=>difficulty[store.get().difficulty];
- const maxEnemy=(type:Mob)=>Math.round((type==='boss'?(isMini()?chapter.mini.hp:chapter.hp):stats[type].hp)*rule().enemyHp);
+ const survivalHealthScale=()=>store.get().gameMode==='survival'?Math.min(3,1+(survivalWave-1)*.12):1;
+ const maxEnemy=(type:Mob)=>enemyHealth(type==='boss'?(isMini()?chapter.mini.hp:chapter.hp):stats[type].hp,rule().enemyHp*survivalHealthScale());
  let audio:AudioContext|undefined, shotSound:AudioBuffer|undefined;
  function burgerPop(powered:boolean,rapid:boolean){
   if(!audio||audio.state!=='running'||store.get().muted)return;
@@ -205,27 +214,54 @@ export function createCityScene(app:Application,stage:Stage){
   const mini=type==='boss'&&isMini();
   const a=mini?monster((['kettle','treadmill','kettle','kettle','treadmill','dumbbell'] as const)[chapterIndex]):type==='boss'&&chapterIndex!==0?chapterBoss(chapterIndex):monster(type),bar=new Graphics(),sh=new Graphics(),guard=new Graphics();
   if(mini)a.body.scale.set(1.8);
-  if(type==='boss'&&!mini){guard.ellipse(0,-91,104,106).stroke({color:0xffd581,width:3,alpha:.66});oval(guard,0,-91,104,106,0xffc26e);guard.alpha=.24;}oval(sh,0,0,stats[type].w*.92,6,0x352941);sh.alpha=.56;
+  if(type==='boss'&&!mini)drawBossGuardVisual(guard);oval(sh,0,0,stats[type].w*.92,6,0x352941);sh.alpha=.56;
   a.root.addChildAt(guard,0);a.root.addChild(bar);actors.addChild(sh,a.root);
-  const e:Enemy={...a,bar,shadow:sh,type,x:px,y:FLOOR,hp:maxEnemy(type),wait:delay+(type==='boss'?1.9:1.15+index*.17)*rule().tempo,warn:0,pattern:0,dash:0,face:-1,flash:0,recovery:0,orbit:0,windup:0,aimSlope:0,shotReady:false,guard};foes.push(e);paintEnemy(e);
+  const survivalTempo=store.get().gameMode==='survival'?Math.max(.55,1/(1+(survivalWave-1)*.035)):1;
+  const e:Enemy={...a,bar,shadow:sh,type,x:px,y:FLOOR,hp:maxEnemy(type),wait:delay+(type==='boss'?1.9:1.15+index*.17)*rule().tempo*survivalTempo,warn:0,pattern:0,dash:0,face:-1,flash:0,recovery:0,orbit:0,windup:0,aimSlope:0,shotReady:false,guard};foes.push(e);paintEnemy(e);
  }
- function paintEnemy(e:Enemy){const s=stats[e.type],g=e.bar.clear(),ww=e.type==='boss'?133:58;box(g,-ww/2,-s.h-18,ww,8,3,0x45324d,2);box(g,-ww/2+2,-s.h-16,(ww-4)*Math.max(0,e.hp/maxEnemy(e.type)),4,2,e.type==='boss'?0xff955c:0xfa7c8d);}
+ function paintEnemy(e:Enemy){drawEnemyHealthBar(e.bar,stats[e.type].h,e.hp/maxEnemy(e.type),e.type==='boss');}
  const isPizza=()=>store.get().hero==='pizza';
  const isFries=()=>store.get().hero==='fries';
  const startingHealth=()=>heroes[store.get().hero].hp+rule().health;
+ function setSurvivalSubmission(id:number,status:AppState['survival']['submissionStatus'],message:string){
+  if(survivalSession?.id===id){const survival=store.get().survival;store.patch({survival:{...survival,submissionStatus:status,submissionMessage:message}});}
+ }
+ function beginSurvivalSession(){
+  const session:SurvivalSession={id:++survivalRunSerial,token:Promise.resolve(null),submissionStarted:false};survivalSession=session;
+  store.patch({survival:{wave:0,score:0,enemiesDefeated:0,duration:0,submissionStatus:'requesting',submissionMessage:'Requesting RUN score token…'}});
+  session.token=requestSurvivalScoreToken().then(({token})=>{setSurvivalSubmission(session.id,'idle','Score token ready.');return token;}).catch(error=>{const message=error instanceof Error?error.message:'RUN score token request failed.';setSurvivalSubmission(session.id,'unavailable',message);return null;});
+ }
+ function startSurvivalWave(wave:number){
+  survivalWave=wave;survivalWaveSize=Math.min(30,4+wave);spawned=0;spawnTimer=.45;cleared=false;
+  store.patch({survival:{...store.get().survival,wave,score:survivalScore,enemiesDefeated:survivalKills,duration:Math.floor(clock)}});
+  notice(`WAVE ${wave} · ${survivalWaveSize} ENEMIES`,1.8);
+ }
+ function submitEndedSurvivalRun(){
+  const session=survivalSession;if(!session||session.submissionStarted)return;session.submissionStarted=true;
+  const result={score:survivalScore,duration:Math.max(1,Math.floor(clock)),wave:survivalWave,enemiesDefeated:survivalKills};
+  setSurvivalSubmission(session.id,'submitting','Submitting score to RUN…');
+  void session.token.then(async token=>{
+   if(!token)throw new Error('No RUN score token; this run was not submitted.');
+   const response=await submitSurvivalScore(token,result.score,result.duration,result.wave,result.enemiesDefeated);
+   if(response.accepted)setSurvivalSubmission(session.id,'submitted',response.rank==null?'Score accepted by RUN.':`Score accepted · rank #${response.rank}.`);
+   else setSurvivalSubmission(session.id,'rejected',response.reason||'RUN did not accept this score.');
+  }).catch(error=>setSurvivalSubmission(session.id,'unavailable',error instanceof Error?error.message:'RUN score submission failed.'));
+ }
  function emptyArena(){
   for(const e of foes.splice(0)){e.root.destroy({children:true});e.shadow.destroy();}
   for(const b of shots.splice(0))b.g.destroy();for(const d of drops.splice(0))d.root.destroy({children:true});for(const p of puffs.splice(0))p.g.destroy({children:true});
   clearMeteor();danger.clear();trails.clear();
  }
  function reset(playing:boolean,index=chapterIndex){
+  const isSurvival=store.get().gameMode==='survival';
   switchChapter(index);emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
-  x=238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
-  clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;
+  x=isSurvival?routes[finalZone()].left+180:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
+  clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;bossEncounterActive=false;bossEncounterTookDamage=false;
+  survivalWave=0;survivalScore=0;survivalKills=0;survivalDurationShown=-1;survivalSession=undefined;
   world.position.set(0);sky.x=0;held.clear();aim=undefined;
-  store.patch({score:0,hp:startingHealth(),coins:0,charge:0,chapter:chapterIndex,zone:0,mode:playing?'play':'ready',stopped:false,boss:-1,bossPhase:0,bossWarning:'',bossGuard:false,kills:0,runSeconds:0,powers:'',cue:'',radio:'',objective:'defend',checkpoint:false,elevated:false});
-  addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();
-  if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}
+  store.patch({score:0,hp:startingHealth(),coins:0,charge:0,chapter:chapterIndex,zone,mode:playing?'play':'ready',stopped:false,boss:-1,bossPhase:0,bossWarning:'',bossGuard:false,kills:0,runSeconds:0,powers:'',cue:'',radio:'',objective:'defend',checkpoint:false,elevated:false,survival:{wave:0,score:0,enemiesDefeated:0,duration:0,submissionStatus:'idle',submissionMessage:''}});
+  if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
+  else{addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}}
  }
  function retryCheckpoint(){
   if(!checkpoint||store.get().mode!=='lost')return;
@@ -233,36 +269,36 @@ export function createCityScene(app:Application,stage:Stage){
   emptyArena();clearInput();cache.visible=false;clearPerch();
   zone=finalZone();x=cp.x;y=FLOOR;vx=0;vy=0;facing=1;grounded=true;
   spawned=0;spawnTimer=.4;cleared=false;clock=cp.clock;fireCd=0;recoil=0;invul=1.1;dtDouble=0;dtRapid=0;dtShield=0;shake=0;frenzy=0;radioTimer=0;bossPhase=1;plateMarks=[];kills=cp.kills;victoryTimer=0;shotLogged=false;
+  bossEncounterActive=true;bossEncounterTookDamage=false;
   camera=clamp(x-365,0,routes[zone].right-W+70);world.x=-camera;
   store.patch({mode:'play',stopped:false,zone,boss:1,bossPhase:1,bossWarning:'',bossGuard:false,hp:cp.hp,score:cp.score,kills,coins:cp.coins,charge:cp.charge,powers:'',radio:'',elevated:false});
   setGate();notice('BOSS RETRY · '+encounterName().toUpperCase());
   event('campaign_checkpoint_retried',{chapter:chapterIndex+1,difficulty:store.get().difficulty});
  }
  function pickup(kind:DropKind,nx:number,ny:number,velocity=0){
-  const c=new Container(),g=new Graphics();c.addChild(g);
-  if(kind==='coin'){oval(g,0,0,10,11,0xd58a3d,2);oval(g,-1,-1,8,9,tint.coin,1.8);line(g,[-2,-5,-2,4],0xfff4ac,2);}
-  else {poly(g,[0,-20,19,-9,19,10,0,20,-19,10,-19,-9],tint[kind],3);const st=new Text({text:({double:'×2',rapid:'ϟ',health:'+',shield:'S'})[kind],style:{fontFamily:'Arial',fill:INK,fontWeight:'900',fontSize:kind==='double'?19:24}});st.anchor.set(.5);c.addChild(st);}
+  const c=kind==='coin'?createFoodCoinVisual():new Container();
+  if(kind!=='coin'){const g=new Graphics();c.addChild(g);poly(g,[0,-20,19,-9,19,10,0,20,-19,10,-19,-9],tint[kind],3);const st=new Text({text:({double:'×2',rapid:'ϟ',health:'+',shield:'S'})[kind],style:{fontFamily:'Arial',fill:INK,fontWeight:'900',fontSize:kind==='double'?19:24}});st.anchor.set(.5);c.addChild(st);}
   c.position.set(nx,ny);projectiles.addChild(c);drops.push({root:c,x:nx,y:ny,dx:velocity,dy:-210,age:0,kind});
  }
  function puff(nx:number,ny:number,c:number,n:number,force=130){
-  for(let i=0;i<n;i++){
-   const angle=Math.random()*Math.PI*2, speed=force*(.35+Math.random()),life=.21+Math.random()*.32,g=new Graphics(),r=2+Math.random()*5;
-   if(i%4===0)poly(g,[-r,0,0,-r*1.5,r,0,0,r*1.5],c,1);else oval(g,0,0,r,r*.72,c);
-   g.position.set(nx,ny);effects.addChild(g);puffs.push({g,x:nx,y:ny,dx:Math.cos(angle)*speed,dy:Math.sin(angle)*speed-30,life,max:life,spin:Math.random()*8-4});
-  }
+  spawnFeedbackPuff(effects,puffs,nx,ny,c,n,force);
  }
  function flashMuzzle(nx:number,ny:number,heading:number,dy:number,powered:boolean){
-  const g=new Graphics(), c=powered?0xff9773:0xffd265;
-  poly(g,[-12,0,-3,-7,4,-5,14,-13,12,-5,25,0,12,5,14,13,4,5,-3,7],c,2);
-  poly(g,[-8,0,1,-3,12,0,1,3],0xfff4c5);
-  g.rotation=Math.atan2(dy,heading);g.position.set(nx,ny);effects.addChild(g);
-  puffs.push({g,x:nx,y:ny,dx:heading*28,dy:0,life:.085,max:.085,spin:0});
+  spawnMuzzleFlashVisual(effects,puffs,nx,ny,heading,dy,powered);
  }
- function ring(nx:number,ny:number,c:number,r:number,life:number){const g=new Graphics();g.circle(0,0,r).stroke({color:c,width:r>50?3:4});g.position.set(nx,ny);effects.addChild(g);puffs.push({g,x:nx,y:ny,dx:0,dy:0,life,max:life,spin:0,ring:true});}
- function say(text:string,nx:number,ny:number,c=0xffe1a2){const g=new Text({text,style:{fontFamily:'Arial',fontSize:22,fill:c,fontWeight:'900',stroke:{color:INK,width:5}}});g.anchor.set(.5);g.position.set(nx,ny);effects.addChild(g);puffs.push({g,x:nx,y:ny,dx:0,dy:-55,life:.7,max:.7,spin:0});}
+ function ring(nx:number,ny:number,c:number,r:number,life:number){spawnFeedbackRing(effects,puffs,nx,ny,c,r,life);}
+ function say(text:string,nx:number,ny:number,c=0xffe1a2){spawnFeedbackText(effects,puffs,text,nx,ny,c);}
  function finish(win:boolean){
   held.clear();aim=undefined;clearMeteor();danger.clear();music.stop();
+  if(store.get().gameMode==='survival'){
+   const duration=Math.floor(clock);store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:survivalKills,runSeconds:duration,survival:{...store.get().survival,score:survivalScore,enemiesDefeated:survivalKills,duration}});
+   event('survival_run_ended',{score:survivalScore,wave:survivalWave,enemiesDefeated:survivalKills,duration});submitEndedSurvivalRun();
+   sound(190,48,.44,'triangle',.09);return;
+  }
   if(win){
+   const beforeAchievements=store.get();
+   const achievementProgress=recordChapterCompletion(beforeAchievements.achievementProgress,chapterIndex,beforeAchievements.difficulty);
+   if(achievementProgress!==beforeAchievements.achievementProgress){store.patch({achievementProgress});progressChanged(true);}
    const s=store.get();
    const unlockedChapter=Math.min(chapters.length-1,Math.max(s.unlockedChapter,chapterIndex+1));
    if(unlockedChapter>s.unlockedChapter){store.patch({unlockedChapter});event('campaign_chapter_unlocked',{chapter:chapterIndex+2});}
@@ -272,9 +308,16 @@ export function createCityScene(app:Application,stage:Stage){
   if(win)sound(420,1120,.46,'sine',.09);else sound(190,48,.44,'triangle',.09);
  }
  function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49){
+  if(store.get().gameMode==='survival'&&store.get().mode!=='play')return;
   if(e.type==='boss'&&x<routes[zone].left+2)return;
-  if(e.type==='boss'&&!isMini()&&e.recovery<=0&&store.get().difficulty!=='story'&&damage<70){damage=Math.ceil(damage*.55);}
-  e.hp-=damage;e.flash=.12;e.body.tint=0xffb6a1;paintEnemy(e);puff(impactX,impactY,damage===20?0xff9873:0xffdc86,5);sound(205,90,.075,'triangle',.034);
+  const incomingDamage=damage;
+  damage=bossDamage(damage,{isBoss:e.type==='boss',isMiniBoss:isMini(),difficulty:store.get().difficulty,recovery:e.recovery});
+  const guardedHit=damage<incomingDamage;
+  const hitStyle=enemyHitStyle(e.type==='boss',guardedHit);
+  e.hp-=damage;e.flash=hitStyle.flashDuration;e.body.tint=hitStyle.tint;paintEnemy(e);
+  puff(impactX,impactY,hitStyle.particleColor,hitStyle.particleCount,hitStyle.particleForce);
+  if(e.type==='boss')ring(impactX,impactY,hitStyle.ringColor,hitStyle.ringRadius,hitStyle.ringLife);
+  sound(205,90,.075,'triangle',.034);
   if(e.type==='boss'){
    if(!isMini()&&bossPhase===1&&e.hp<=maxEnemy(e.type)*.5&&e.hp>0){
     bossPhase=2;e.warn=0;e.dash=0;e.wait=1.12;e.recovery=.9;e.pattern=attacks().length-1;
@@ -285,9 +328,11 @@ export function createCityScene(app:Application,stage:Stage){
    store.patch({boss:Math.max(0,e.hp)/maxEnemy(e.type)});
   }
   if(e.hp>0)return;
-  const points=e.type==='boss'&&isMini()?620:stats[e.type].points;const score=store.get().score+points;kills++;store.patch({score,kills});event('combat_enemy_defeated',{enemy:e.type,score});event('score_changed',{score});
-  const n=e.type==='boss'?(isMini()?5:9):3;
-  for(let i=0;i<n;i++)pickup('coin',e.x,e.y-33,(i-(n-1)/2)*(e.type==='boss'?47:112));
+  const points=e.type==='boss'&&isMini()?620:stats[e.type].points;const score=store.get().score+points;kills++;
+  if(store.get().gameMode==='survival'){survivalScore+=points;survivalKills++;store.patch({score:survivalScore,kills,charge:Math.min(3,store.get().charge+1),survival:{...store.get().survival,score:survivalScore,enemiesDefeated:survivalKills}});}
+  else store.patch({score,kills});
+  event('combat_enemy_defeated',{enemy:e.type,score:store.get().score});event('score_changed',{score:store.get().score});
+  if(store.get().gameMode!=='survival'){const n=e.type==='boss'?(isMini()?5:9):3;for(let i=0;i<n;i++)pickup('coin',e.x,e.y-33,(i-(n-1)/2)*(e.type==='boss'?47:112));}
   const before=foes.indexOf(e);foes.splice(before,1);e.shadow.destroy();e.guard.visible=false;
   const life=.34;effects.addChild(e.root);puffs.push({g:e.root,x:e.x,y:e.y,dx:e.face*-65,dy:-105,life,max:life,spin:e.face*-3});
   ring(e.x,e.y-32,stats[e.type].tint,e.type==='boss'?120:40,.36);puff(e.x,e.y-31,stats[e.type].tint,e.type==='boss'?30:16,220);say('+'+points,e.x,e.y-stats[e.type].h-19);shake=e.type==='boss'?15:5;sound(280,59,.2,'sawtooth',.029);
@@ -297,10 +342,16 @@ export function createCityScene(app:Application,stage:Stage){
     cleared=true;setGate();store.patch({boss:-1,bossPhase:0,bossWarning:'',bossGuard:false});
     pickup('health',e.x+20,FLOOR-25,35);pickup('shield',e.x-24,FLOOR-25,-40);
     event('combat_miniboss_defeated',{chapter:chapterIndex+1,boss:chapter.mini.name});notice('MINIBOSS DOWN · BOSS GATE OPEN',3.7);
-   }else{victoryTimer=1.55;store.patch({bossWarning:'',bossGuard:false});notice(chapter.boss.toUpperCase()+' DOWN!',1.55);}
+   }else{
+    const s=store.get(),achievementProgress=recordMainBossVictory(s.achievementProgress,bossEncounterActive&&!bossEncounterTookDamage);
+    if(achievementProgress!==s.achievementProgress){store.patch({achievementProgress});progressChanged(true);}
+    bossEncounterActive=false;victoryTimer=1.55;store.patch({bossWarning:'',bossGuard:false});notice(chapter.boss.toUpperCase()+' DOWN!',1.55);
+   }
    return;
   }
-  if(!foes.length && spawned>=routes[zone].wave.length){
+  if(store.get().gameMode==='survival'){
+   // Survival wave transitions are advanced by the scene's normal ticker.
+  }else if(!foes.length && spawned>=routes[zone].wave.length){
     pickup((['double','rapid','shield'] as const)[zone]??'health',e.x+42,FLOOR-33,38);
     if(zone>=1)pickup('health',e.x-30,FLOOR-33,-70);
     event('level_block_cleared',{block:zone+1});
@@ -315,8 +366,11 @@ export function createCityScene(app:Application,stage:Stage){
  function hurt(damage:number){
   if(invul>0||store.get().mode!=='play')return;
   if(dtShield>0){invul=.35;puff(x,y-45,0x9affea,7);ring(x,y-42,0x91ffda,52,.3);event('combat_shield_blocked',{damage});return;}
-  damage=Math.max(1,Math.round(damage*rule().damage));
-  const hp=Math.max(0,store.get().hp-damage);store.patch({hp});event('combat_burger_hit',{hp,damage});invul=1.05;shake=11;puff(x,y-41,0xff8f74,14);say('−'+damage,x,y-64,0xff9875);sound(120,44,.2,'sawtooth',.048);if(!hp)finish(false);
+  const survivalDamageScale=store.get().gameMode==='survival'?Math.min(2.4,1+(survivalWave-1)*.055):1;
+  damage=receivedDamage(damage,rule().damage*survivalDamageScale);
+  const previousHp=store.get().hp,hp=Math.max(0,previousHp-damage);
+  if(bossEncounterActive&&hp<previousHp)bossEncounterTookDamage=true;
+  store.patch({hp});event('combat_burger_hit',{hp,damage});invul=1.05;shake=11;puff(x,y-41,0xff8f74,14);say('−'+damage,x,y-64,0xff9875);sound(120,44,.2,'sawtooth',.048);if(!hp)finish(false);
  }
  function bullet(nx:number,ny:number,dx:number,dy:number,damage:number,enemy=false,r=10,weapon:Weapon='standard'){
   const g=enemy?new Graphics():isPizza()?pizzaSlice():isFries()?fry():miniBurger();
@@ -344,14 +398,10 @@ export function createCityScene(app:Application,stage:Stage){
  }
  function stepMeteor(dt:number){
   if(!meteor)return;
-  const m=meteor;m.t+=dt;const f=clamp(m.t/.50,0,1), q=f*f;
-  m.g.position.set(m.x-(1-q)*145,80+(FLOOR-134)*q);m.g.rotation=m.storm?f*12:-.45+.65*q;
-  m.storm?.forEach((piece,i)=>{piece.position.set(m.x+(i?1:-1)*145,80+(FLOOR-125)*q);piece.rotation=(i?1:-1)*f*15;});
-  meteorTarget.clear();oval(meteorTarget,m.x,FLOOR-6,104,13,0xffcb5c);meteorTarget.alpha=.23+f*.36;
+  const m=meteor;m.t+=dt;const f=updateFallingSpecialVisual(m,meteorTarget,FLOOR,m.t);
   if(f<1)return;
   clearMeteor();shake=16;
-  sound(87,33,.42,'sawtooth',.085);ring(m.x,FLOOR-35,0xffd351,205,.52);ring(m.x,FLOOR-35,0xffa36b,145,.43);puff(m.x,FLOOR-35,0xffc953,26,395);say(m.storm?'PIZZA STORM!':'BURGER METEOR!',m.x,FLOOR-120);
-  if(m.storm)for(const dx of [-145,145]){ring(m.x+dx,FLOOR-32,0xff9581,94,.42);puff(m.x+dx,FLOOR-34,0xffab65,12,235);}
+  sound(87,33,.42,'sawtooth',.085);spawnFallingSpecialImpactVisual(m,FLOOR,effects,puffs);
   for(const e of [...foes])if(Math.abs(e.x-m.x)<(m.storm?355:295))hurtEnemy(e,m.storm?(m.powered?128:86):(m.powered?150:100));
   for(const b of shots)if(b.enemy&&Math.abs(b.x-m.x)<310)b.ttl=0;
  }
@@ -360,7 +410,8 @@ export function createCityScene(app:Application,stage:Stage){
   const s=store.get(); if(s.paused||s.shopOpen)return;unlock();
   if(a==='mute'){store.patch({muted:!s.muted});event('audio_toggled',{muted:!s.muted});return;}
   if(a==='pause'){if(s.mode==='play'){held.clear();aim=undefined;store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
-  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');reset(false);return;}
+  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
+  if(a==='survival'&&s.mode==='ready'){store.patch({gameMode:'survival'});reset(true);return;}
   if(a==='chapter'){
    const index=Number(source);
    if(s.mode==='ready'&&Number.isInteger(index)&&index>=0&&index<chapters.length&&index<=s.unlockedChapter){event('campaign_chapter_selected',{chapter:index+1});reset(false,index);}return;
@@ -370,7 +421,7 @@ export function createCityScene(app:Application,stage:Stage){
   }
   if(s.stopped)return;
   if(a==='checkpoint'){retryCheckpoint();return;}
-  if(a==='start'){if(s.mode!=='play'){event(s.mode==='ready'?'menu_start':'menu_retry');reset(true);}return;}
+  if(a==='start'){if(s.mode!=='play'){if(s.gameMode==='survival')event('survival_run_retried');else event(s.mode==='ready'?'menu_start':'menu_retry');reset(true);}return;}
   if(s.mode==='lost'||s.mode==='won')return;
   if(s.mode==='ready'){if(a==='drop')return;reset(true);}
   if(a==='auto'){const auto=!store.get().auto;store.patch({auto});event('combat_autofire_toggled',{enabled:auto});return;}
@@ -407,34 +458,46 @@ export function createCityScene(app:Application,stage:Stage){
   clock+=dt;
   if(s.mode==='play'){
    const move=Number([...held.values()].includes('right'))-Number([...held.values()].includes('left'));
-   const route=routes[zone];const last=zone===finalZone();
+   const route=routes[zone];const current=route;const last=zone===finalZone();
    if(move)facing=move;
    vx+=(move*((grounded?325:303)+(isPizza()?-18:isFries()?35:0))-vx)*Math.min(1,dt*(move?18:24));
    x=clamp(x+vx*dt,routes[0].left,route.right+(cleared?30:0));
-   const shownZone=routes.findIndex((r,i)=>i<=zone&&x<r.right+12);
-   const district=shownZone===-1?zone:shownZone;
-   if(s.zone!==district){store.patch({zone:district});if(district<zone)event('level_backtracked',{chapter:chapterIndex+1,block:district+1});}
-   if(zone===0&&s.objective==='collect'&&x>=cacheAt()-36&&y>=FLOOR-65){
-    const item=objectives[chapterIndex];
-    cleared=true;cache.visible=false;store.patch({objective:'done',hp:Math.min(startingHealth(),s.hp+18),score:s.score+150});
-    setGate();notice(item.done.toUpperCase()+' · +18 HEALTH',2.6);relay(item.line);
-    puff(cacheAt(),FLOOR-46,0xffd878,15,165);ring(cacheAt(),FLOOR-39,0xffdb84,48,.4);sound(420,830,.24,'triangle',.073);
-    event('campaign_objective_completed',{chapter:chapterIndex+1,objective:item.marker});event('score_changed',{score:s.score+150});
-   }
-   if(cleared&&!last&&x>=route.right+12){
-    zone++;cleared=false;spawned=0;spawnTimer=.05;setGate();const bossRoom=zone>=miniZone();store.patch({zone,boss:bossRoom?1:-1});event('level_block_entered',{block:zone+1,chapter:chapterIndex+1});notice(bossRoom?(isMini()?'MINIBOSS · ':'BOSS FIGHT · ')+encounterName().toUpperCase():'NEW BLOCK · '+chapter.zones[zone].toUpperCase());
-    if(zone===1&&radioTimer<=0)radio(zone);else if(zone===miniZone())relay(radioBoss[chapterIndex][0]);else if(zone===finalZone())relay(radioBoss[chapterIndex][1]);
-    if(bossRoom){bossPhase=1;store.patch({hp:Math.min(startingHealth(),s.hp+(isMini()?13:15)),bossPhase});event(isMini()?'combat_miniboss_encountered':'combat_boss_encountered',{chapter:chapterIndex+1,boss:encounterName()});
-     if(!isMini()){
-      const live=store.get(), floor=live.difficulty==='story'?1:live.difficulty==='hard'?.5:.65;
-      checkpoint={x,score:live.score,coins:live.coins,charge:live.charge,kills,clock,hp:Math.max(live.hp,Math.ceil(startingHealth()*floor))};
-      store.patch({checkpoint:true});notice('CHECKPOINT · '+encounterName().toUpperCase(),2.3);
-      event('campaign_checkpoint_reached',{chapter:chapterIndex+1});
+   if(s.gameMode==='survival'){
+    if(s.zone!==zone)store.patch({zone});
+    const duration=Math.floor(clock);if(duration!==survivalDurationShown){survivalDurationShown=duration;store.patch({runSeconds:duration,survival:{...store.get().survival,duration}});}
+    spawnTimer-=dt;
+    if(spawnTimer<=0&&spawned<survivalWaveSize){
+     const types:Mob[]=['dumbbell','kettle','treadmill'];const type=types[(spawned+survivalWave-1)%types.length];
+     const px=clamp(x+330+(spawned%3)*42,route.left+36,route.right-42);addEnemy(type,px,spawned,0);spawned++;
+     spawnTimer=Math.max(.36,1.05-survivalWave*.035);
+    }else if(spawned>=survivalWaveSize&&foes.length===0)startSurvivalWave(survivalWave+1);
+   }else{
+    const shownZone=routes.findIndex((r,i)=>i<=zone&&x<r.right+12);
+    const district=shownZone===-1?zone:shownZone;
+    if(s.zone!==district){store.patch({zone:district});if(district<zone)event('level_backtracked',{chapter:chapterIndex+1,block:district+1});}
+    if(zone===0&&s.objective==='collect'&&x>=cacheAt()-36&&y>=FLOOR-65){
+     const item=objectives[chapterIndex];
+     cleared=true;cache.visible=false;store.patch({objective:'done',hp:Math.min(startingHealth(),s.hp+18),score:s.score+150});
+     setGate();notice(item.done.toUpperCase()+' · +18 HEALTH',2.6);relay(item.line);
+     puff(cacheAt(),FLOOR-46,0xffd878,15,165);ring(cacheAt(),FLOOR-39,0xffdb84,48,.4);sound(420,830,.24,'triangle',.073);
+     event('campaign_objective_completed',{chapter:chapterIndex+1,objective:item.marker});event('score_changed',{score:s.score+150});
+    }
+    if(cleared&&!last&&x>=route.right+12){
+     zone++;cleared=false;spawned=0;spawnTimer=.05;setGate();const bossRoom=zone>=miniZone();store.patch({zone,boss:bossRoom?1:-1});event('level_block_entered',{block:zone+1,chapter:chapterIndex+1});notice(bossRoom?(isMini()?'MINIBOSS · ':'BOSS FIGHT · ')+encounterName().toUpperCase():'NEW BLOCK · '+chapter.zones[zone].toUpperCase());
+     if(zone===1&&radioTimer<=0)radio(zone);else if(zone===miniZone())relay(radioBoss[chapterIndex][0]);else if(zone===finalZone())relay(radioBoss[chapterIndex][1]);
+     if(bossRoom){bossPhase=1;store.patch({hp:Math.min(startingHealth(),s.hp+(isMini()?13:15)),bossPhase});event(isMini()?'combat_miniboss_encountered':'combat_boss_encountered',{chapter:chapterIndex+1,boss:encounterName()});
+      if(!isMini()){
+       bossEncounterActive=true;bossEncounterTookDamage=false;
+       const live=store.get(), floor=live.difficulty==='story'?1:live.difficulty==='hard'?.5:.65;
+       checkpoint={x,score:live.score,coins:live.coins,charge:live.charge,kills,clock,hp:Math.max(live.hp,Math.ceil(startingHealth()*floor))};
+       store.patch({checkpoint:true});notice('CHECKPOINT · '+encounterName().toUpperCase(),2.3);
+       event('campaign_checkpoint_reached',{chapter:chapterIndex+1});
+      }
      }
     }
+    spawnTimer-=dt;
+    if(spawnTimer<=0&&spawned<current.wave.length){const k=current.wave[spawned];const px=clamp(Math.max(x+(k==='boss'?520:350),current.right-145)+(spawned%2)*75,current.left+210,current.right-42);addEnemy(k,px,spawned,k==='boss'?1:0);spawned++;spawnTimer=zone===0?1.5:zone===1?1.32:1.08;}
    }
-   const current=routes[zone];spawnTimer-=dt;
-   if(spawnTimer<=0&&spawned<current.wave.length){const k=current.wave[spawned];const px=clamp(Math.max(x+(k==='boss'?520:350),current.right-145)+(spawned%2)*75,current.left+210,current.right-42);addEnemy(k,px,spawned,k==='boss'?1:0);spawned++;spawnTimer=zone===0?1.5:zone===1?1.32:1.08;}
    if(landed&&!validSurface(landed)){landed=undefined;grounded=false;coyote=.09;store.patch({elevated:false});}
    if(jumpBuffer>0&&(grounded||coyote>0||airJump)){
     const second=!grounded&&coyote<=0;
@@ -488,7 +551,7 @@ export function createCityScene(app:Application,stage:Stage){
      }
      if(target){facing=target.x>=x?1:-1;dy=clamp((target.y-(target.type==='boss'?75:31)-y+39)/Math.max(26,Math.abs(target.x-x)),y<FLOOR-72?-2.8:-.7,y<FLOOR-72?2.8:.7);}
     }
-    const nx=x+facing*58,ny=y-40,damage=(isPizza()?13:isFries()?5:10)*powerBonus(s.arsenal)*w.damage*(dtDouble>0?2:1);
+    const nx=x+facing*58,ny=y-40,damage=playerShotDamage(isPizza()?13:isFries()?5:10,s.arsenal,weapon,dtDouble>0);
     const close=foes.find(e=>Math.abs(e.x-x)<52 && ny>e.y-stats[e.type].h && ny<e.y && (e.x-x)*facing>-12);
     if(close&&!isPizza()&&weapon!=='spread')hurtEnemy(close,damage,nx,ny);
     else for(const offset of w.spread){
@@ -511,7 +574,7 @@ export function createCityScene(app:Application,stage:Stage){
      e.wait=Math.max(e.wait,.38);e.recovery=0;continue;
     }
     const lead=clamp(vx*.24,-78,78), hard=store.get().difficulty==='hard', story=store.get().difficulty==='story';
-    e.wait-=dt;e.flash-=dt;e.recovery=Math.max(0,e.recovery-dt);if(e.flash<=0)e.body.tint=e.warn>0?(Math.sin(clock*36)>0?0xffb0a3:0xffffff):0xffffff;
+    e.wait-=dt*(s.gameMode==='survival'?1+(survivalWave-1)*.035:1);e.flash-=dt;e.recovery=Math.max(0,e.recovery-dt);if(e.flash<=0)e.body.tint=e.warn>0?(Math.sin(clock*36)>0?0xffb0a3:0xffffff):0xffffff;
     if(!arenaBoss&&followLedges(e,dt,current.right-34))continue;
     if(e.warn>0){
      e.warn-=dt;
@@ -558,7 +621,8 @@ export function createCityScene(app:Application,stage:Stage){
      if(!story&&!arenaBoss&&e.type==='dumbbell'&&dist<225&&dist>85&&foes.some(o=>o!==e&&(o.x-x)*delta<0&&Math.abs(o.x-x)<dist)&&e.wait>0)e.orbit=.22;
      e.orbit=Math.max(0,e.orbit-dt);
      const crowd=arenaBoss?0:foes.reduce((sum,o)=>o===e||Math.abs(o.x-e.x)>=60?sum:sum+(e.x>=o.x?1:-1)*(60-Math.abs(e.x-o.x))*.8,0);
-     if(dist>range || (dist<150&&(e.type==='treadmill'||arenaBoss)))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*dt;
+     const survivalSpeed=s.gameMode==='survival'?Math.min(1.65,1+(survivalWave-1)*.025):1;
+     if(dist>range || (dist<150&&(e.type==='treadmill'||arenaBoss)))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*survivalSpeed*dt;
      e.x+=crowd*dt;
      const extra=arenaBoss?145:e.type==='kettle'?108:e.type==='treadmill'?100:24;
      const ranged=!arenaBoss&&(e.type==='treadmill'||dist>(e.type==='kettle'?158:72)||Math.abs(y-e.y)>68);
@@ -660,7 +724,7 @@ export function createCityScene(app:Application,stage:Stage){
     danger.moveTo(start,ny).lineTo(start+boss.face*226,ny).stroke({color:0xffcc89,alpha:a,width:3,cap:'round'});
    }
   }
-  for(let i=puffs.length-1;i>=0;i--){const p=puffs[i];p.life-=dt;if(p.life<=0){p.g.destroy({children:true});puffs.splice(i,1);continue;}p.x+=p.dx*dt;p.y+=p.dy*dt;p.g.position.set(p.x,p.y);p.g.alpha=Math.min(1,p.life/p.max*1.8);p.g.rotation+=p.spin*dt;if(p.ring)p.g.scale.set(.3+(1-p.life/p.max)*1.15);}
+  updateFeedbackParticles(puffs,dt);
   recoil=Math.max(0,recoil-dt);shake=Math.max(0,shake-dt*42);
   camera+=(clamp(x-365,0,routes[finalZone()].right-W+70)-camera)*Math.min(1,dt*7);world.x=-camera+(shake?Math.sin(clock*102)*shake*.6:0);sky.x=-camera*.25;props.show(camera);
   if(cache.visible&&s.objective==='collect')cacheLabel.y=-98+Math.sin(clock*6)*4;

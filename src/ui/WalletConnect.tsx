@@ -1,0 +1,180 @@
+import { useEffect, useRef, useState } from 'react';
+
+const X_LAYER_CHAIN_ID = '0xc4'; // X Layer mainnet (196)
+const X_LAYER = {
+    chainId: X_LAYER_CHAIN_ID,
+    chainName: 'X Layer',
+    nativeCurrency: { name: 'OKB', symbol: 'OKB', decimals: 18 },
+    rpcUrls: ['https://rpc.xlayer.tech'],
+    blockExplorerUrls: ['https://www.oklink.com/xlayer'],
+};
+
+interface Eip1193Provider {
+    request(args: { method: string; params?: unknown[] | object }): Promise<unknown>;
+    on?(event: string, listener: (...args: unknown[]) => void): void;
+    removeListener?(event: string, listener: (...args: unknown[]) => void): void;
+    isMetaMask?: boolean;
+}
+interface ProviderInfo { uuid: string; name: string; icon: string; rdns: string }
+interface ProviderDetail { info: ProviderInfo; provider: Eip1193Provider }
+interface EthereumWindow extends Window {
+    ethereum?: Eip1193Provider & { providers?: Eip1193Provider[]; isMetaMask?: boolean };
+}
+
+function shortAddress(address: string) { return `${address.slice(0, 6)}…${address.slice(-4)}`; }
+function normalizeChainId(value: unknown) {
+    if (typeof value !== 'string' || !value) return '';
+    try {
+        const chain = BigInt(value);
+        return chain >= 0n ? `0x${chain.toString(16)}` : '';
+    } catch { return ''; }
+}
+function errorMessage(error: unknown) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 4001) return 'Wallet request was cancelled.';
+    return error instanceof Error ? error.message : 'Wallet request failed. Please try again.';
+}
+
+export default function WalletConnect() {
+    const [providers, setProviders] = useState<ProviderDetail[]>([]);
+    const [provider, setProvider] = useState<Eip1193Provider>();
+    const [address, setAddress] = useState('');
+    const [chainId, setChainId] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const manualWalletAction = useRef(false);
+
+    useEffect(() => {
+        const found = new Map<string, ProviderDetail>();
+        const inspected = new Set<Eip1193Provider>();
+        let restored = false;
+        let active = true;
+        const register = (info: ProviderInfo, wallet: Eip1193Provider) => {
+            found.set(info.uuid, { info, provider: wallet });
+            setProviders([...found.values()]);
+            if (inspected.has(wallet)) return;
+            inspected.add(wallet);
+
+            // eth_accounts is a passive permission check; it never prompts or
+            // signs. Restore only providers that already authorize an account.
+            void Promise.all([
+                wallet.request({ method: 'eth_accounts' }),
+                wallet.request({ method: 'eth_chainId' }),
+            ]).then(([accounts, chain]) => {
+                if (!active || restored || manualWalletAction.current) return;
+                const account = Array.isArray(accounts) && typeof accounts[0] === 'string'
+                    ? accounts[0]
+                    : '';
+                if (!account) return;
+                restored = true;
+                setProvider(wallet);
+                setAddress(account);
+                setChainId(normalizeChainId(chain));
+            }).catch(() => {
+                // A wallet may be locked or temporarily unavailable. Keep the
+                // explicit Connect action available and do not infer a network.
+            });
+        };
+        const accept = (event: Event) => {
+            const detail = (event as CustomEvent<ProviderDetail>).detail;
+            if (!detail?.provider || !detail.info?.uuid) return;
+            register(detail.info, detail.provider);
+        };
+        window.addEventListener('eip6963:announceProvider', accept);
+        window.dispatchEvent(new Event('eip6963:requestProvider'));
+        const ethereum = (window as EthereumWindow).ethereum;
+        if (ethereum) {
+            const list = ethereum.providers?.length ? ethereum.providers : [ethereum];
+            for (const item of list) {
+                const name = item.isMetaMask ? 'MetaMask' : 'Browser wallet';
+                register({ uuid: name, name, icon: '', rdns: '' }, item);
+            }
+        }
+        return () => {
+            active = false;
+            window.removeEventListener('eip6963:announceProvider', accept);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!provider) return;
+        const accountsChanged = (...args: unknown[]) => {
+            const accounts = args[0];
+            setAddress(Array.isArray(accounts) && typeof accounts[0] === 'string' ? accounts[0] : '');
+            setError('');
+        };
+        const chainChanged = (...args: unknown[]) => {
+            setChainId(normalizeChainId(args[0]));
+        };
+        provider.on?.('accountsChanged', accountsChanged);
+        provider.on?.('chainChanged', chainChanged);
+        return () => {
+            provider.removeListener?.('accountsChanged', accountsChanged);
+            provider.removeListener?.('chainChanged', chainChanged);
+        };
+    }, [provider]);
+
+    const syncProvider = async (wallet: Eip1193Provider) => {
+        const [accounts, chain] = await Promise.all([
+            wallet.request({ method: 'eth_accounts' }),
+            wallet.request({ method: 'eth_chainId' }),
+        ]);
+        setAddress(Array.isArray(accounts) && typeof accounts[0] === 'string' ? accounts[0] : '');
+        setChainId(normalizeChainId(chain));
+    };
+
+    const connect = async (wallet: Eip1193Provider) => {
+        manualWalletAction.current = true;
+        setBusy(true); setError(''); setProvider(wallet); setAddress(''); setChainId('');
+        try {
+            const accounts = await wallet.request({ method: 'eth_requestAccounts' });
+            if (!Array.isArray(accounts) || typeof accounts[0] !== 'string') throw new Error('No account was returned by the wallet.');
+            setAddress(accounts[0]);
+            const chain = await wallet.request({ method: 'eth_chainId' });
+            setChainId(normalizeChainId(chain));
+        } catch (reason) { setError(errorMessage(reason)); }
+        finally { setBusy(false); }
+    };
+
+    const switchNetwork = async () => {
+        if (!provider) return;
+        setBusy(true); setError('');
+        try {
+            try {
+                await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: X_LAYER_CHAIN_ID }] });
+            } catch (reason) {
+                if (!(reason && typeof reason === 'object' && 'code' in reason && reason.code === 4902)) throw reason;
+                await provider.request({ method: 'wallet_addEthereumChain', params: [X_LAYER] });
+                await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: X_LAYER_CHAIN_ID }] });
+            }
+            await syncProvider(provider);
+        } catch (reason) { setError(errorMessage(reason)); }
+        finally { setBusy(false); }
+    };
+
+    const disconnect = () => {
+        manualWalletAction.current = true;
+        setProvider(undefined); setAddress(''); setChainId(''); setError('');
+    };
+    const onXLayer = chainId === X_LAYER_CHAIN_ID;
+    const wrongNetwork = Boolean(address && chainId && !onXLayer);
+    const unknownNetwork = Boolean(address && !chainId);
+
+    return <div className="wallet-control">
+        {!address ? <div className="wallet-connectors">
+            <button className="wallet-btn" type="button" disabled={busy || providers.length === 0}
+                onClick={() => providers.length === 1 ? void connect(providers[0].provider) : document.getElementById('wallet-options')?.toggleAttribute('data-open')}
+                aria-label={providers.length ? 'Connect wallet' : 'No browser wallet detected'}>
+                {busy ? 'CONNECTING…' : providers.length ? 'CONNECT WALLET' : 'NO WALLET'}
+            </button>
+            {providers.length > 1 && <div className="wallet-options" id="wallet-options">
+                {providers.map(item => <button key={item.info.uuid} type="button" onClick={() => { document.getElementById('wallet-options')?.removeAttribute('data-open'); void connect(item.provider); }}>{item.info.name}</button>)}
+            </div>}
+        </div> : <>
+            {!onXLayer && <button className="wallet-btn wallet-wrong-chain" type="button" onClick={() => void switchNetwork()} disabled={busy}>SWITCH TO X LAYER</button>}
+            <button className="wallet-btn wallet-address" type="button" onClick={disconnect} title="Disconnect wallet">
+                <i className={onXLayer ? 'wallet-dot' : 'wallet-dot off'} />{shortAddress(address)}{wrongNetwork ? ' · WRONG NETWORK' : unknownNetwork ? ' · NETWORK UNKNOWN' : ' · X LAYER'}
+            </button>
+        </>}
+        {error && <span className="wallet-error" role="status">{error}</span>}
+    </div>;
+}

@@ -18,13 +18,14 @@ import RundotGameAPI from '@series-inc/rundot-game-sdk/api';
 import type { Subscription } from '@series-inc/rundot-game-sdk';
 
 export function event(name: string, props?: Record<string, string | number | boolean>) {
-    try { RundotGameAPI.analytics.recordCustomEvent(name, props); } catch { /* preview without host */ }
+    if (!_ready) return;
+    try { void RundotGameAPI.analytics.recordCustomEvent(name, props).catch(() => {}); } catch { /* preview without host */ }
 }
-registerLifecycles({onPause:()=>event('game_paused'),onResume:()=>event('game_resumed'),onSleep:()=>event('game_sleep'),onQuit:()=>event('game_quit')});
 
 let _ready = false;
+let telemetryLifecyclesRegistered = false;
 
-/** True when context and the profile getter confirm that the RUN host answered. */
+/** True only when the real RUN host (not the SDK's standalone mock) answered. */
 export function sdkReady(): boolean {
     return _ready;
 }
@@ -37,12 +38,21 @@ export function sdkReady(): boolean {
  */
 export async function initSdk(): Promise<boolean> {
     try {
-        if (!RundotGameAPI.context) {
+        if (!RundotGameAPI.context || RundotGameAPI.isMock()) {
+            _ready = false;
+            return false;
+        }
+        if (!RundotGameAPI.getProfile) {
             throw new Error('RUN host initialization did not complete');
         }
         RundotGameAPI.getProfile();
         _ready = true;
+        if (!telemetryLifecyclesRegistered) {
+            telemetryLifecyclesRegistered = true;
+            registerLifecycles({onPause:()=>event('game_paused'),onResume:()=>event('game_resumed'),onSleep:()=>event('game_sleep'),onQuit:()=>event('game_quit')});
+        }
     } catch (err) {
+        _ready = false;
         console.warn('[runSdk] RUN host is unavailable; running without it (local dev?)', err);
     }
     return _ready;
@@ -82,6 +92,7 @@ export function registerLifecycles(
     { onPause, onResume, onSleep, onAwake, onQuit, onBackButton }: LifecycleConfig = {}
 ): { unsubscribeAll(): void } {
     const subs: Subscription[] = [];
+    if (!_ready) return { unsubscribeAll() {} };
     const hook = (name: keyof LifecycleConfig, cb: LifecycleCallback | undefined) => {
         if (!cb) return;
         try {

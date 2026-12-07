@@ -1,0 +1,26 @@
+{
+  "minDurationSec": 1,
+  "maxDurationSec": 3600,
+  "minScore": 0,
+  "maxScore": 999999999,
+  "requiresToken": true,
+  "enableScoreSealing": false,
+  "modes": {
+    "survival": {
+      "displayName": "Survival"
+    }
+  },
+  "periods": {
+    "alltime": {
+      "displayName": "All Time",
+      "type": "alltime"
+    }
+  },
+  "antiCheat": {
+    "enableRateLimit": true,
+    "enableZScoreDetection": false
+  },
+  "displaySettings": {
+    "maxEntriesPerPage": 50
+  }
+}

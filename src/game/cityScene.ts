@@ -53,7 +53,7 @@ export function createCityScene(app:Application,stage:Stage){
  const fixedStep = new FixedStepAccumulator();
  let simulationTick=0, replayRecorder:ReplayRecorder|undefined;
  let bossChallengeMode=false, activeBossChallenge:WalletBoundBossChallenge|undefined;
- let bossChallengeFrames:BossEncounterInputFrame[]=[], bossChallengeFramesOverflowed=false, bossChallengeVerificationBusy=false;
+ let bossChallengeFrames:BossEncounterInputFrame[]=[], bossChallengeFramesOverflowed=false, bossChallengeVerificationBusy=false, bossChallengeJumpPressed=false;
  const root=stage.root, sky=skyline(), world=new Container(), actors=new Container(), projectiles=new Container(), effects=new Container(), gates=new Graphics();
  const city=scenery();let props=city, chapterIndex=0, chapter=chapters[0], routes=chapter.routes;
  root.addChild(sky,world);world.addChild(props.root,gates,actors,projectiles,effects);
@@ -83,7 +83,7 @@ export function createCityScene(app:Application,stage:Stage){
  let landed:Surface|undefined, airJump=true, coyote=0, fallThrough:Surface|undefined;
  const roofRewards=new Container();world.addChildAt(roofRewards,world.getChildIndex(actors));
  let stashes:{g:Graphics,x:number,y:number}[]=[];
- const canClimb=()=>chapterIndex===0&&x<routes[miniZone()].left;
+ const canClimb=()=>!bossChallengeMode&&chapterIndex===0&&x<routes[miniZone()].left;
  const validSurface=(surface:Surface)=>canClimb()&&x>=surface.left-6&&x<=surface.right+6;
  function clearPerch(){landed=undefined;airJump=true;coyote=0;fallThrough=undefined;}
  function prepareStashes(){
@@ -337,8 +337,8 @@ export function createCityScene(app:Application,stage:Stage){
   const isSurvival=store.get().gameMode==='survival';
   const isBossChallenge=bossChallengeMode&&Boolean(activeBossChallenge);
   switchChapter(index);
-  if(isBossChallenge)routes=[{left:112,right:1040,wave:['boss']}];
-  emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
+  if(isBossChallenge)routes=[{left:140,right:1012,wave:['boss']}];
+  emptyArena();checkpoint=undefined;clearPerch();if(!isBossChallenge){prepareObjective();prepareStashes();}
   x=isSurvival?routes[finalZone()].left+180:isBossChallenge?250:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival||isBossChallenge?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
   clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;bossEncounterActive=false;bossEncounterTookDamage=false;
   survivalWave=0;survivalScore=0;survivalKills=0;survivalDurationShown=-1;survivalSession=undefined;
@@ -347,7 +347,7 @@ export function createCityScene(app:Application,stage:Stage){
   if(isBossChallenge){
    addEnemy('boss',892,0);spawned=1;bossPhase=1;bossEncounterActive=true;bossEncounterTookDamage=false;
    setGate();store.patch({boss:1,bossPhase:1,objective:'defend'});
-   bossChallengeFrames=[];bossChallengeFramesOverflowed=false;bossChallengeVerificationBusy=false;
+   bossChallengeFrames=[];bossChallengeFramesOverflowed=false;bossChallengeVerificationBusy=false;bossChallengeJumpPressed=false;
    if(playing){event('combat_boss_encountered',{chapter:1,boss:'Giant Barbell',challenge:true});notice('GIANT BARBELL CHALLENGE');}
   }else if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
   else{addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}}
@@ -548,12 +548,12 @@ export function createCityScene(app:Application,stage:Stage){
    return;
   }
   held.set(source,a);recordControl(a,true,source);
-  if(a==='jump'){jumpBuffer=.16;event('control_jump_pressed');}
+  if(a==='jump'){jumpBuffer=bossChallengeMode?.12:.16;if(bossChallengeMode)bossChallengeJumpPressed=true;event('control_jump_pressed');}
   else if(a==='fire'){fireBuffer=.24;event('control_fire_pressed',{source:source.startsWith('mouse')?'mouse':source.startsWith('touch')?'touch':'keyboard'});}
   else event('control_move_pressed',{direction:a});
  }
  receiver=act;
- const clearInput=()=>{if(held.size||aim||jumpBuffer>0||fireBuffer>0)replayRecorder?.recordClear(replayTick());held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;};
+ const clearInput=()=>{if(held.size||aim||jumpBuffer>0||fireBuffer>0)replayRecorder?.recordClear(replayTick());held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;bossChallengeJumpPressed=false;};
  const keydown=(e:KeyboardEvent)=>{if(store.get().shopOpen)return;const a=binds[e.code];if(!a||e.altKey||e.ctrlKey||e.metaKey||(e.target instanceof HTMLButtonElement && (e.code==='Space'||e.code==='Enter')))return;e.preventDefault();if(!e.repeat)act(a,true,e.code);};
  const keyup=(e:KeyboardEvent)=>{const a=binds[e.code];if(a)act(a,false,e.code);};
  const point=(e:FederatedPointerEvent)=>{const p=root.toLocal(e.global);return {x:p.x+camera,y:p.y};};
@@ -600,7 +600,8 @@ export function createCityScene(app:Application,stage:Stage){
    const move=Number([...held.values()].includes('right'))-Number([...held.values()].includes('left'));
    if(bossChallengeMode&&activeBossChallenge){
     if(bossChallengeFrames.length<BOSS_ENCOUNTER_MAX_TICKS){
-     bossChallengeFrames.push({move:move as -1|0|1,jump:[...held.values()].includes('jump'),fire:s.auto||[...held.values()].includes('fire')});
+     bossChallengeFrames.push({move:move as -1|0|1,jump:bossChallengeJumpPressed||[...held.values()].includes('jump'),fire:s.auto||[...held.values()].includes('fire')||fireBuffer>dt});
+     bossChallengeJumpPressed=false;
     }else bossChallengeFramesOverflowed=true;
    }
    const route=routes[zone];const current=route;const last=zone===finalZone();
@@ -690,8 +691,8 @@ export function createCityScene(app:Application,stage:Stage){
    if(!held.has('mouse')&&!fireBuffer)aim=undefined;
    if((s.auto||manual||frenzy>0)&&fireCd<=0){
     const firing=resolvePlayerFiring({
-     x,y,facing,floor:FLOOR,hero:s.hero,weapon:s.weapon,arsenal:s.arsenal,
-     manual,aim:manual&&aim?aim:null,frenzy:frenzy>0,rapid:dtRapid>0,doubleDamage:dtDouble>0,
+     x,y,facing:bossChallengeMode?(foes.find(e=>e.type==='boss')?.x??x)>=x?1:-1:facing,floor:FLOOR,hero:s.hero,weapon:s.weapon,arsenal:s.arsenal,
+     manual:bossChallengeMode?false:manual,aim:bossChallengeMode?null:manual&&aim?aim:null,frenzy:frenzy>0,rapid:dtRapid>0,doubleDamage:dtDouble>0,
      targets:foes.map(e=>({x:e.x,y:e.y,height:stats[e.type].h,isBoss:e.type==='boss'})),
     });
     facing=firing.facing;

@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import issueHandler from '../api/boss-challenge.ts';
+import verifyHandler from '../api/boss-challenge-verify.ts';
+import {
+  GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
+  issueGiantBarbellChallenge,
+  verifyGiantBarbellChallengeToken,
+} from '../server/bossChallenge.ts';
+import {
+  BOSS_ENCOUNTER_REPLAY_VERSION,
+  GIANT_BARBELL_CHALLENGE,
+} from '../src/game/simulation/bossEncounter.ts';
+
+const SECRET = 'test-secret-with-at-least-32-bytes-for-hmac';
+const originalSecret = process.env.BOSS_CHALLENGE_SECRET;
+
+function setSecret(value = SECRET) {
+  process.env.BOSS_CHALLENGE_SECRET = value;
+}
+
+function request(method, body) {
+  return new Request('https://food-legends.example/api/boss-challenge', {
+    method,
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+test('issued challenge binds a unique ID, expiry and fixed configuration', () => {
+  const first = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  const second = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  assert.notEqual(first.challengeId, second.challengeId);
+  assert.equal(first.challenge, GIANT_BARBELL_CHALLENGE);
+  assert.equal(first.replayVersion, BOSS_ENCOUNTER_REPLAY_VERSION);
+  assert.equal(first.expiresAt - first.issuedAt, GIANT_BARBELL_CHALLENGE_TTL_SECONDS);
+  assert.deepEqual(first.configuration, {
+    hero: 'burger',
+    weapon: 'standard',
+    difficulty: 'arcade',
+    upgrades: { power: 0, speed: 0, range: 0 },
+    arena: 'flat-v1',
+  });
+  assert.ok(first.token.length < 2048);
+});
+
+test('challenge token accepts only the right secret and valid expiry', () => {
+  const issued = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  assert.ok(verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_001_000));
+  assert.equal(verifyGiantBarbellChallengeToken(issued.token, 'wrong-secret-also-over-32-bytes', 1_800_000_001_000), null);
+  assert.equal(verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_000_000 + 16 * 60_000), null);
+  const signatureStart = issued.token.indexOf('.') + 1;
+  const firstSignatureChar = issued.token[signatureStart];
+  const changedSignature = issued.token.slice(0, signatureStart)
+    + (firstSignatureChar === 'A' ? 'B' : 'A')
+    + issued.token.slice(signatureStart + 1);
+  assert.equal(verifyGiantBarbellChallengeToken(changedSignature, SECRET, 1_800_000_001_000), null);
+  assert.equal(verifyGiantBarbellChallengeToken('not-a-token', SECRET), null);
+});
+
+test('weak secrets and invalid clocks cannot issue challenges', () => {
+  assert.throws(() => issueGiantBarbellChallenge('short'), /32 bytes/);
+  assert.throws(() => issueGiantBarbellChallenge(SECRET, -1), /issue time/);
+});
+
+test('issue endpoint refuses non-POST and missing secret', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    assert.equal((await issueHandler.fetch(request('GET'))).status, 405);
+    delete process.env.BOSS_CHALLENGE_SECRET;
+    const unavailable = await issueHandler.fetch(request('POST'));
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error, 'challenge_service_unavailable');
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('issue endpoint returns a signed challenge without caching it', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const response = await issueHandler.fetch(request('POST'));
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
+    const challenge = await response.json();
+    assert.ok(verifyGiantBarbellChallengeToken(challenge.token, SECRET));
+    assert.equal(challenge.challenge, GIANT_BARBELL_CHALLENGE);
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('verification endpoint rejects malformed requests and invalid tokens', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    assert.equal((await verifyHandler.fetch(request('GET'))).status, 405);
+    assert.equal((await verifyHandler.fetch(request('POST', { challengeToken: 'x' }))).status, 400);
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: 'not-a-token',
+      replay: {},
+    }));
+    assert.equal(response.status, 401);
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('verification endpoint derives the win from replayed inputs', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const challenge = issueGiantBarbellChallenge(SECRET);
+    const replay = {
+      version: BOSS_ENCOUNTER_REPLAY_VERSION,
+      challenge: GIANT_BARBELL_CHALLENGE,
+      frames: Array.from({ length: 1400 }, (_, tick) => ({
+        move: tick % 240 < 120 ? 1 : -1,
+        jump: tick % 90 < 7,
+        fire: true,
+      })),
+    };
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token,
+      replay,
+    }));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.challengeId, challenge.challengeId);
+    assert.equal(result.verified, true);
+    assert.equal(result.result.status, 'won');
+    assert.ok(result.result.playerHealth > 0);
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('verification endpoint rejects client-supplied outcome fields', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const challenge = issueGiantBarbellChallenge(SECRET);
+    const invalidReplay = {
+      version: BOSS_ENCOUNTER_REPLAY_VERSION,
+      challenge: GIANT_BARBELL_CHALLENGE,
+      frames: [{ move: 0, jump: false, fire: false }],
+      outcome: { won: true },
+    };
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token,
+      replay: invalidReplay,
+    }));
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'invalid_replay');
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});

@@ -10,6 +10,7 @@ import { useStore } from '../state/store.ts';
 import LoadingScreen from './LoadingScreen.tsx';
 
 import Hud from './Hud.tsx';
+import '../styles/walletChallenge.css';
 import BossLeaderboard from './BossLeaderboard.tsx';
 import GameCanvas from '../game/GameCanvas.tsx';
 

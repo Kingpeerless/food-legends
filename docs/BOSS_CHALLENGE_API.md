@@ -6,7 +6,13 @@ These endpoints are for the standalone, fixed-configuration Giant Barbell challe
 
 `POST /api/boss-challenge`
 
-No request body is required. The server returns a signed challenge with a 15-minute expiry and the canonical setup:
+Request JSON:
+
+\`\`\`json
+{ "walletAddress": "0x..." }
+\`\`\`
+
+The server normalizes the EVM address, binds it into the HMAC-signed token, and writes the address alongside the token hash to the persistent challenge ledger. The returned challenge expires after 15 minutes and contains the canonical setup:
 
 - Burger hero
 - Standard weapon
@@ -28,6 +34,7 @@ Request JSON:
 ```json
 {
   "challengeToken": "<token returned by the issue endpoint>",
+  "walletSignature": "0x<65-byte EIP-191 personal_sign signature>",
   "replay": {
     "version": 1,
     "challenge": "giant-barbell-arcade-v1",
@@ -38,7 +45,21 @@ Request JSON:
 }
 ```
 
-The server verifies the HMAC token and expiry, atomically claims the matching unconsumed database record, then runs the deterministic simulator using server-defined rules. The token hash must match the stored record. A concurrent request cannot claim a challenge already being processed. A successful win consumes the record; later submissions receive `409 challenge_already_used`. Failed/non-winning attempts release the record for retry, with a maximum of five attempts per challenge. Processing claims have a 45-second lease so abandoned requests can be retried.
+The server verifies the HMAC token and expiry, recovers the signer of the EIP-191 message defined below, checks that it matches the wallet address bound into the token and ledger, and then atomically claims the unconsumed record. It runs the deterministic simulator only after those checks pass. A concurrent request cannot claim a challenge already being processed. A successful win consumes the record; later submissions receive `409 challenge_already_used`. Failed/non-winning attempts release the record for retry, with a maximum of five attempts per challenge. Processing claims have a 45-second lease so abandoned requests can be retried.
+
+The exact message signed with `personal_sign` is:
+
+\`\`\`text
+FOOD LEGENDS - GIANT BARBELL CHALLENGE
+
+Sign this message to prove ownership of the wallet for this challenge.
+This is an off-chain signature and does not authorize a transaction.
+
+Challenge token:
+<the exact token returned by the issue endpoint>
+\`\`\`
+
+The wallet control emits a `food-legends:boss-challenge-ready` browser event with the signed challenge details for the gameplay layer. The replay submission path still needs to consume that event and attach the signature.
 
 Client-supplied boss health, player health, loadout, difficulty, and outcome fields are not accepted as replay data.
 
@@ -46,10 +67,11 @@ A successful response includes `verified: true` only when the simulator derives 
 
 ## Security boundaries still open
 
-- Tokens are stateless and can be reused until expiry. There is no persistent challenge-consumption store in this project yet.
-- Challenges are not bound to a wallet or authenticated player. Possession of a valid token is enough to submit a replay.
-- No rate limiter or abuse quota is wired into these endpoints.
+- The EIP-191 proof supports externally owned accounts (EOAs). EIP-1271 contract-wallet signature validation is not implemented.
+- The wallet signature proves control of the address bound into this standalone challenge, but does not prove campaign progression or a unique human identity.
+- The event is emitted by the wallet control, but the actual in-game replay capture/submission flow still needs to consume it and send `walletSignature` with the replay.
+- No per-IP rate limiter or abuse quota is wired into these endpoints.
 - The simulator verifies only the standalone flat-arena challenge. It does not prove campaign progression or reproduce every production scene detail.
-- A verification response is not yet a claim credential. Do not issue an NFT or achievement from it until wallet ownership, one-time claim consumption, and issuer authorization are implemented.
+- A verification response is not yet an NFT claim credential. Do not mint an NFT or grant a permanent achievement from it until the contract's exact issuer-signature domain, wallet/nonce rules, and claim function have been checked against the deployed verifier.
 
-For single-use claims, add a persistent challenge/claim ledger or use the contract's replay-protected nonce after the verified run has been bound to the claimant's authenticated wallet.
+The challenge ledger makes each successful challenge single-use. Contract claim authorization remains a separate step and must use the existing verifier contract's canonical EIP-712 domain and replay protection.

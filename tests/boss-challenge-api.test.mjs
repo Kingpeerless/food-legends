@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { privateKeyToAccount } from 'viem/accounts';
 import issueHandler from '../api/boss-challenge.ts';
 import verifyHandler from '../api/boss-challenge-verify.ts';
 import { setChallengeStoreAdapterForTests, persistIssuedChallenge } from '../server/bossChallengeStore.ts';
 import {
   GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
+  getWalletChallengeMessage,
   issueGiantBarbellChallenge,
+  normalizeWalletAddress,
   verifyGiantBarbellChallengeToken,
 } from '../server/bossChallenge.ts';
 import {
@@ -14,6 +17,7 @@ import {
 } from '../src/game/simulation/bossEncounter.ts';
 
 const SECRET = 'test-secret-with-at-least-32-bytes-for-hmac';
+const account = privateKeyToAccount('0x' + '1'.repeat(64));
 const originalSecret = process.env.BOSS_CHALLENGE_SECRET;
 
 function setSecret(value = SECRET) {
@@ -25,12 +29,12 @@ test.afterEach(() => setChallengeStoreAdapterForTests(null));
 function useMemoryChallengeStore() {
   const rows = new Map();
   setChallengeStoreAdapterForTests({
-    async persistIssuedChallenge(id, token, issuedAt, expiresAt) {
-      rows.set(id, { token, issuedAt, expiresAt, status: 'issued', attempts: 0 });
+    async persistIssuedChallenge(id, token, walletAddress, issuedAt, expiresAt) {
+      rows.set(id, { token, walletAddress, issuedAt, expiresAt, status: 'issued', attempts: 0 });
     },
-    async claimChallenge(id, token) {
+    async claimChallenge(id, token, walletAddress) {
       const row = rows.get(id);
-      if (!row || row.token !== token) return { claimed: false, reason: 'not_found' };
+      if (!row || row.token !== token || row.walletAddress !== walletAddress) return { claimed: false, reason: 'not_found' };
       if (row.expiresAt * 1000 <= Date.now()) return { claimed: false, reason: 'expired' };
       if (row.status === 'consumed') return { claimed: false, reason: 'consumed' };
       if (row.status === 'processing') return { claimed: false, reason: 'busy' };
@@ -57,10 +61,17 @@ function request(method, body) {
   });
 }
 
-test('issued challenge binds a unique ID, expiry and fixed configuration', async () => {
-  const first = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
-  const second = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+test('wallet addresses are normalized and invalid values are rejected', () => {
+  assert.equal(normalizeWalletAddress(account.address.toUpperCase().replace('0X', '0x')), account.address.toLowerCase());
+  assert.equal(normalizeWalletAddress('0x0000000000000000000000000000000000000000'), null);
+  assert.equal(normalizeWalletAddress('0x1234'), null);
+});
+
+test('issued challenge binds the wallet, unique ID, expiry and fixed configuration', async () => {
+  const first = await issueGiantBarbellChallenge(SECRET, account.address, 1_800_000_000_000);
+  const second = await issueGiantBarbellChallenge(SECRET, account.address, 1_800_000_000_000);
   assert.notEqual(first.challengeId, second.challengeId);
+  assert.equal(first.walletAddress, account.address.toLowerCase());
   assert.equal(first.challenge, GIANT_BARBELL_CHALLENGE);
   assert.equal(first.replayVersion, BOSS_ENCOUNTER_REPLAY_VERSION);
   assert.equal(first.expiresAt - first.issuedAt, GIANT_BARBELL_CHALLENGE_TTL_SECONDS);
@@ -72,10 +83,11 @@ test('issued challenge binds a unique ID, expiry and fixed configuration', async
     arena: 'flat-v1',
   });
   assert.ok(first.token.length < 2048);
+  assert.ok(await verifyGiantBarbellChallengeToken(first.token, SECRET, 1_800_000_001_000));
 });
 
 test('challenge token accepts only the right secret and valid expiry', async () => {
-  const issued = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  const issued = await issueGiantBarbellChallenge(SECRET, account.address, 1_800_000_000_000);
   assert.ok(await verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_001_000));
   assert.equal(await verifyGiantBarbellChallengeToken(issued.token, 'wrong-secret-also-over-32-bytes', 1_800_000_001_000), null);
   assert.equal(await verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_000_000 + 16 * 60_000), null);
@@ -89,8 +101,9 @@ test('challenge token accepts only the right secret and valid expiry', async () 
 });
 
 test('weak secrets and invalid clocks cannot issue challenges', async () => {
-  await assert.rejects(issueGiantBarbellChallenge('short'), /32 bytes/);
-  await assert.rejects(issueGiantBarbellChallenge(SECRET, -1), /issue time/);
+  await assert.rejects(issueGiantBarbellChallenge('short', account.address), /32 bytes/);
+  await assert.rejects(issueGiantBarbellChallenge(SECRET, 'not-a-wallet'), /wallet address/);
+  await assert.rejects(issueGiantBarbellChallenge(SECRET, account.address, -1), /issue time/);
 });
 
 test('issue endpoint refuses non-POST and missing secret', async () => {
@@ -113,12 +126,14 @@ test('issue endpoint returns a signed challenge without caching it', async () =>
   try {
     setSecret();
     useMemoryChallengeStore();
-    const response = await issueHandler.fetch(request('POST'));
+    useMemoryChallengeStore();
+    const response = await issueHandler.fetch(request('POST', { walletAddress: account.address }));
     assert.equal(response.status, 201);
     assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
     const challenge = await response.json();
     assert.ok(await verifyGiantBarbellChallengeToken(challenge.token, SECRET));
     assert.equal(challenge.challenge, GIANT_BARBELL_CHALLENGE);
+    assert.equal(challenge.walletAddress, account.address.toLowerCase());
   } finally {
     if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
     else process.env.BOSS_CHALLENGE_SECRET = previous;
@@ -133,6 +148,7 @@ test('verification endpoint rejects malformed requests and invalid tokens', asyn
     assert.equal((await verifyHandler.fetch(request('POST', { challengeToken: 'x' }))).status, 400);
     const response = await verifyHandler.fetch(request('POST', {
       challengeToken: 'not-a-token',
+      walletSignature: '0x' + '0'.repeat(130),
       replay: {},
     }));
     assert.equal(response.status, 401);
@@ -147,8 +163,9 @@ test('verification endpoint derives the win from replayed inputs', async () => {
   try {
     setSecret();
     useMemoryChallengeStore();
-    const challenge = await issueGiantBarbellChallenge(SECRET);
-    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.issuedAt, challenge.expiresAt);
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+    const walletSignature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
     const replay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,
@@ -160,15 +177,17 @@ test('verification endpoint derives the win from replayed inputs', async () => {
     };
     const response = await verifyHandler.fetch(request('POST', {
       challengeToken: challenge.token,
+      walletSignature,
       replay,
     }));
     assert.equal(response.status, 200);
     const result = await response.json();
     assert.equal(result.challengeId, challenge.challengeId);
+    assert.equal(result.walletAddress, account.address.toLowerCase());
     assert.equal(result.verified, true);
     assert.equal(result.result.status, 'won');
     assert.ok(result.result.playerHealth > 0);
-    const replayed = await verifyHandler.fetch(request('POST', { challengeToken: challenge.token, replay }));
+    const replayed = await verifyHandler.fetch(request('POST', { challengeToken: challenge.token, walletSignature, replay }));
     assert.equal(replayed.status, 409);
     assert.equal((await replayed.json()).error, 'challenge_already_used');
   } finally {
@@ -182,8 +201,9 @@ test('verification endpoint rejects client-supplied outcome fields', async () =>
   try {
     setSecret();
     useMemoryChallengeStore();
-    const challenge = await issueGiantBarbellChallenge(SECRET);
-    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.issuedAt, challenge.expiresAt);
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+    const walletSignature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
     const invalidReplay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,
@@ -192,6 +212,7 @@ test('verification endpoint rejects client-supplied outcome fields', async () =>
     };
     const response = await verifyHandler.fetch(request('POST', {
       challengeToken: challenge.token,
+      walletSignature,
       replay: invalidReplay,
     }));
     assert.equal(response.status, 400);

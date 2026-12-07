@@ -9,11 +9,13 @@ import { chapters, dispatches, objectives, radioBoss, warnings, type Attack } fr
 import { difficulty, heroes } from './options.ts';
 import { fry, makeFries } from './friesArt.ts';
 import { createMusic } from './music.ts';
-import { fireDelay, reachBonus, weapons, type Weapon } from './arsenal.ts';
+import { reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from './simulation/bossCombat.ts';
-import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
+import { enemyHealth, receivedDamage } from './combatDamage.ts';
 import { resolveEnemyHit } from './simulation/combat.ts';
+import { resolveBossHit } from './simulation/bossHit.ts';
+import { resolvePlayerFiring } from './simulation/playerFiring.ts';
 import { advanceProjectile, projectileHitsPlayer, projectileHitsEnemy, isProjectileOutOfBounds } from './simulation/projectiles.ts';
 import { advanceBossDash, advanceBossPursuit } from './simulation/bossMovement.ts';
 import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
@@ -348,14 +350,21 @@ export function createCityScene(app:Application,stage:Stage){
   const {score,coins}=store.get(),runSeconds=Math.floor(clock);event(win?'level_completed':'game_over',{score,coins,kills,runSeconds,difficulty:store.get().difficulty,chapter:chapterIndex+1,zone:zone+1});store.patch({mode:win?'won':'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills,runSeconds});
   if(win)sound(420,1120,.46,'sine',.09);else sound(190,48,.44,'triangle',.09);
  }
- function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49){
+ function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49,preResolvedHit?:ReturnType<typeof resolveEnemyHit>){
   if(store.get().gameMode==='survival'&&store.get().mode!=='play')return;
   if(e.type==='boss'&&x<routes[zone].left+2)return;
-  const hit=resolveEnemyHit({
-   health:e.hp,damage,isBoss:e.type==='boss',isMiniBoss:isMini(),
-   difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
-   phaseTransitionThreshold:maxEnemy(e.type)*.5,
-  });
+  const hit=preResolvedHit??(e.type==='boss'
+   ?resolveBossHit({
+     source:{type:'direct'},target:{x:e.x,y:e.y,width:stats.boss.w,height:stats.boss.h},
+     health:e.hp,damage,isMiniBoss:isMini(),difficulty:store.get().difficulty,
+     recovery:e.recovery,phase:bossPhase,phaseTransitionThreshold:maxEnemy(e.type)*.5,
+    }).hit
+   :resolveEnemyHit({
+     health:e.hp,damage,isBoss:false,isMiniBoss:false,
+     difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
+     phaseTransitionThreshold:maxEnemy(e.type)*.5,
+    }));
+  if(!hit)return;
   damage=hit.appliedDamage;
   const guardedHit=hit.guarded;
   const hitStyle=enemyHitStyle(e.type==='boss',guardedHit);
@@ -418,12 +427,12 @@ export function createCityScene(app:Application,stage:Stage){
   if(bossEncounterActive&&hp<previousHp)bossEncounterTookDamage=true;
   store.patch({hp});event('combat_burger_hit',{hp,damage});invul=1.05;shake=11;puff(x,y-41,0xff8f74,14);say('−'+damage,x,y-64,0xff9875);sound(120,44,.2,'sawtooth',.048);if(!hp)finish(false);
  }
- function bullet(nx:number,ny:number,dx:number,dy:number,damage:number,enemy=false,r=10,weapon:Weapon='standard'){
+ function bullet(nx:number,ny:number,dx:number,dy:number,damage:number,enemy=false,r=10,weapon:Weapon='standard',lifetime?:number){
   const g=enemy?new Graphics():isPizza()?pizzaSlice():isFries()?fry():miniBurger();
   if(enemy){oval(g,0,0,r,r*.84,0xff8d78,2.5);oval(g,0,0,r*.57,r*.46,0xffd487);line(g,[-r*.55,1,r*.64,-2],0xfff4bd,2);}
   if(!enemy&&weapon==='spread')g.scale.set(.74);
   if(!enemy&&weapon==='launcher'){g.scale.set(1.28,.87);g.rotation=Math.atan2(dy,dx);}
-  const life=enemy?2.8:1.4*reachBonus(store.get().arsenal)*weapons[weapon].reach;
+  const life=lifetime??(enemy?2.8:1.4*reachBonus(store.get().arsenal)*weapons[weapon].reach);
   projectiles.addChild(g);g.position.set(nx,ny);shots.push({g,x:nx,y:ny,dx,dy,damage,ttl:life,life,weapon,r,enemy,hits:!enemy&&isPizza()?new Set<Enemy>():undefined});
  }
  function blast():boolean{
@@ -598,31 +607,24 @@ export function createCityScene(app:Application,stage:Stage){
    fireBuffer=Math.max(0,fireBuffer-dt);
    if(!held.has('mouse')&&!fireBuffer)aim=undefined;
    if((s.auto||manual||frenzy>0)&&fireCd<=0){
-    const weapon:Weapon=frenzy>0?'standard':s.weapon, w=weapons[weapon];
-    let dy=0;
-    if(manual&&aim){facing=aim.x>=x?1:-1;dy=clamp((aim.y-(y-39))/Math.max(26,Math.abs(aim.x-x)), -2.5,2.5);}
-    else if(!manual||y<FLOOR-72){
-     let target:Enemy|undefined;
-     for(const e of foes){
-      const distance=Math.abs(e.x-x);
-      if(distance>=w.aim*reachBonus(s.arsenal)||(manual&&(e.x-x)*facing< -24))continue;
-      if(!target||distance<Math.abs(target.x-x))target=e;
+    const firing=resolvePlayerFiring({
+     x,y,facing,floor:FLOOR,hero:s.hero,weapon:s.weapon,arsenal:s.arsenal,
+     manual,aim:manual&&aim?aim:null,frenzy:frenzy>0,rapid:dtRapid>0,doubleDamage:dtDouble>0,
+     targets:foes.map(e=>({x:e.x,y:e.y,height:stats[e.type].h,isBoss:e.type==='boss'})),
+    });
+    facing=firing.facing;
+    if(firing.directTargetIndex!==null){
+     const close=foes[firing.directTargetIndex];
+     if(close)hurtEnemy(close,firing.damage,firing.muzzleX,firing.muzzleY);
+    }else{
+     for(const shot of firing.projectiles){
+      bullet(shot.x,shot.y,shot.dx,shot.dy,shot.damage,false,shot.radius,shot.weapon,shot.lifetime);
      }
-     if(target){facing=target.x>=x?1:-1;dy=clamp((target.y-(target.type==='boss'?75:31)-y+39)/Math.max(26,Math.abs(target.x-x)),y<FLOOR-72?-2.8:-.7,y<FLOOR-72?2.8:.7);}
     }
-    const nx=x+facing*58,ny=y-40,damage=playerShotDamage(isPizza()?13:isFries()?5:10,s.arsenal,weapon,dtDouble>0);
-    const close=foes.find(e=>Math.abs(e.x-x)<52 && ny>e.y-stats[e.type].h && ny<e.y && (e.x-x)*facing>-12);
-    if(close&&!isPizza()&&weapon!=='spread')hurtEnemy(close,damage,nx,ny);
-    else for(const offset of w.spread){
-     const slope=dy+offset,speed=w.velocity/Math.hypot(1,slope);
-     const muzzle=(Math.abs(dy)>.65||isPizza()||weapon==='spread')?x+facing*19:nx;
-     bullet(muzzle,ny,facing*speed,slope*speed,damage,false,weapon==='spread'?6:10,weapon);
-    }
-    if(frenzy>0){for(const spread of [-145,145])bullet(nx,ny,facing*795,dy*750+spread,damage);}
-    flashMuzzle(nx,ny,facing,dy,dtDouble>0);recoil=.1;fireBuffer=0;
-    fireCd=(frenzy>0?.075:dtRapid>0?(isFries()?.065:.085):isPizza()?.34:isFries()?.125:.21)*fireDelay(s.arsenal)*w.delay;
-    if(weapon==='spread')sound(420,155,.12,'triangle',.12);else if(weapon==='launcher')sound(660,210,.14,'triangle',.11);else if(isPizza())sound(570,295,.09,'triangle',.082);else if(isFries())sound(650,420,.052,'triangle',.054);else burgerPop(dtDouble>0,dtRapid>0);
-    if(!shotLogged){shotLogged=true;event('combat_first_shot',{automatic:s.auto&&!manual,weapon});}
+    fireCd=firing.cooldown;fireBuffer=0;
+    flashMuzzle(firing.muzzleX,firing.muzzleY,facing,firing.aimSlope,dtDouble>0);recoil=.1;
+    if(firing.weapon==='spread')sound(420,155,.12,'triangle',.12);else if(firing.weapon==='launcher')sound(660,210,.14,'triangle',.11);else if(isPizza())sound(570,295,.09,'triangle',.082);else if(isFries())sound(650,420,.052,'triangle',.054);else burgerPop(dtDouble>0,dtRapid>0);
+    if(!shotLogged){shotLogged=true;event('combat_first_shot',{automatic:s.auto&&!manual,weapon:firing.weapon});}
    }
    stepMeteor(dt);
    for(const e of foes){
@@ -724,7 +726,20 @@ export function createCityScene(app:Application,stage:Stage){
     const b=shots[i],motion=advanceProjectile(b,dt);b.ttl=motion.ttl;b.x=motion.x;b.y=motion.y;b.g.position.set(b.x,b.y);if(b.weapon!=='launcher'||isPizza())b.g.rotation+=dt*(b.dx<0?-8:8);
     if(motion.canCollide){
      if(b.enemy){if(projectileHitsPlayer({x:b.x,y:b.y,radius:b.r},{x,y},zone<miniZone()||x>=current.left+2)){hurt(b.damage);b.ttl=0;}}
-     else for(const e of foes){const m=stats[e.type];if(projectileHitsEnemy({x:b.x,y:b.y,radius:b.r},{x:e.x,y:e.y,width:m.w,height:m.h},b.hits?.has(e)??false)){hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}}
+     else for(const e of foes){
+      const m=stats[e.type];
+      if(e.type==='boss'){
+       const bossHit=resolveBossHit({
+        source:{type:'projectile',projectile:{x:b.x,y:b.y,radius:b.r},alreadyHit:b.hits?.has(e)??false},
+        target:{x:e.x,y:e.y,width:m.w,height:m.h},health:e.hp,damage:b.damage,isMiniBoss:isMini(),
+        difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
+        phaseTransitionThreshold:maxEnemy(e.type)*.5,
+       });
+       if(bossHit.collided&&bossHit.hit){hurtEnemy(e,b.damage,b.x,b.y,bossHit.hit);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}
+      }else if(projectileHitsEnemy({x:b.x,y:b.y,radius:b.r},{x:e.x,y:e.y,width:m.w,height:m.h},b.hits?.has(e)??false)){
+       hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;
+      }
+     }
     }
     if(b.ttl<=0||isProjectileOutOfBounds(b.y,FLOOR)){b.g.destroy();shots.splice(i,1);}
    }

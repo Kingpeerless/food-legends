@@ -15,6 +15,7 @@ import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from '.
 import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
 import { resolveEnemyHit } from './simulation/combat.ts';
 import { advanceProjectile, projectileHitsPlayer, projectileHitsEnemy, isProjectileOutOfBounds } from './simulation/projectiles.ts';
+import { advanceBossDash, advanceBossPursuit } from './simulation/bossMovement.ts';
 import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
 import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
@@ -664,21 +665,33 @@ export function createCityScene(app:Application,stage:Stage){
       sound(110,63,.13,'triangle',.037);
      }
     } else if(e.dash>0){
-     e.dash-=dt;
-     if(e.dash<=0){
-      if(arenaBoss){const timing=resolveBossDashRecovery(s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=timing.wait;}
-      else e.recovery=.78;
+     if(arenaBoss){
+      const movement=advanceBossDash({
+       x:e.x,dash:e.dash,face:e.face,deltaSeconds:dt,speed:isMini()?510:640,
+       playerX:x,playerY:y,floor:FLOOR,contactRange:104,contactDamage:isMini()?17:25,
+      });
+      e.x=movement.x;e.dash=movement.dash;
+      if(movement.finished){const timing=resolveBossDashRecovery(s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=timing.wait;}
+      if(movement.contactDamage>0)hurt(movement.contactDamage);
+     }else{
+      e.dash-=dt;if(e.dash<=0)e.recovery=.78;
+      e.x+=e.face*385*dt;
+      if(Math.abs(x-e.x)<59&&y>FLOOR-54)hurt(17);
      }
-     e.x+=e.face*(arenaBoss?(isMini()?510:640):385)*dt;
-     if(Math.abs(x-e.x)<(arenaBoss?104:59)&&y>FLOOR-(arenaBoss?74:54))hurt(arenaBoss?(isMini()?17:25):17);if(Math.random()<.35)puff(e.x-e.face*63,e.y-5,0xd3a6a3,2,105);
+     if(Math.random()<.35)puff(e.x-e.face*63,e.y-5,0xd3a6a3,2,105);
     } else{
-     e.face=sgn;
      const range=arenaBoss?(isMini()?290:350):e.type==='treadmill'?295:e.type==='kettle'?88:55;
      if(!story&&!arenaBoss&&e.type==='dumbbell'&&dist<225&&dist>85&&foes.some(o=>o!==e&&(o.x-x)*delta<0&&Math.abs(o.x-x)<dist)&&e.wait>0)e.orbit=.22;
      e.orbit=Math.max(0,e.orbit-dt);
      const crowd=arenaBoss?0:foes.reduce((sum,o)=>o===e||Math.abs(o.x-e.x)>=60?sum:sum+(e.x>=o.x?1:-1)*(60-Math.abs(e.x-o.x))*.8,0);
      const survivalSpeed=s.gameMode==='survival'?Math.min(1.65,1+(survivalWave-1)*.025):1;
-     if(dist>range || (dist<150&&(e.type==='treadmill'||arenaBoss)))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*survivalSpeed*dt;
+     if(arenaBoss){
+      const movement=advanceBossPursuit({bossX:e.x,playerX:x,speed:stats[e.type].speed*survivalSpeed,deltaSeconds:dt,preferredRange:range,backoffDistance:150});
+      e.x=movement.x;e.face=movement.face;
+     }else{
+      e.face=sgn;
+      if(dist>range || (dist<150&&e.type==='treadmill'))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*survivalSpeed*dt;
+     }
      e.x+=crowd*dt;
      const extra=arenaBoss?145:e.type==='kettle'?108:e.type==='treadmill'?100:24;
      const ranged=!arenaBoss&&(e.type==='treadmill'||dist>(e.type==='kettle'?158:72)||Math.abs(y-e.y)>68);

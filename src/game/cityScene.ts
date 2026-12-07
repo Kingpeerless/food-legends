@@ -14,6 +14,7 @@ import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { bossTiming } from './bossTiming.ts';
 import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
 import { resolveEnemyHit } from './simulation/combat.ts';
+import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
 import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
 import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
@@ -511,8 +512,13 @@ export function createCityScene(app:Application,stage:Stage){
    const move=Number([...held.values()].includes('right'))-Number([...held.values()].includes('left'));
    const route=routes[zone];const current=route;const last=zone===finalZone();
    if(move)facing=move;
-   vx+=(move*((grounded?325:303)+(isPizza()?-18:isFries()?35:0))-vx)*Math.min(1,dt*(move?18:24));
-   x=clamp(x+vx*dt,routes[0].left,route.right+(cleared?30:0));
+   const heroSpeedOffset=isPizza()?-18:isFries()?35:0;
+   const horizontal=advancePlayerHorizontal({
+    x,velocity:vx,direction:move,grounded,deltaSeconds:dt,
+    groundSpeed:325+heroSpeedOffset,airSpeed:303+heroSpeedOffset,
+    minX:routes[0].left,maxX:route.right+(cleared?30:0),
+   });
+   x=horizontal.x;vx=horizontal.velocity;
    if(s.gameMode==='survival'){
     if(s.zone!==zone)store.patch({zone});
     const duration=Math.floor(clock);if(duration!==survivalDurationShown){survivalDurationShown=duration;store.patch({runSeconds:duration,survival:{...store.get().survival,duration}});}
@@ -550,19 +556,19 @@ export function createCityScene(app:Application,stage:Stage){
     if(spawnTimer<=0&&spawned<current.wave.length){const k=current.wave[spawned];const px=clamp(Math.max(x+(k==='boss'?520:350),current.right-145)+(spawned%2)*75,current.left+210,current.right-42);addEnemy(k,px,spawned,k==='boss'?1:0);spawned++;spawnTimer=zone===0?1.5:zone===1?1.32:1.08;}
    }
    if(landed&&!validSurface(landed)){landed=undefined;grounded=false;coyote=.09;store.patch({elevated:false});}
-   if(jumpBuffer>0&&(grounded||coyote>0||airJump)){
-    const second=!grounded&&coyote<=0;
-    if(second)airJump=false;
+   const jump=resolvePlayerJump({jumpBuffer,grounded,coyote,airJump},dt,canClimb());
+   jumpBuffer=jump.jumpBuffer;coyote=jump.coyote;
+   if(jump.jumped){
+    const second=jump.second;
     if(landed){landed=undefined;store.patch({elevated:false});}
-    grounded=false;coyote=0;vy=second?-585:canClimb()?-655:-510;jumpBuffer=0;
+    grounded=jump.grounded;airJump=jump.airJump;vy=jump.velocity;
     puff(x,y-2,second?0xffdb74:0xfbc9a2,second?9:6,second?126:78);
     if(second)ring(x,y-10,0xffdf8c,29,.22);
     sound(second?340:180,second?690:385,.12,'triangle',.05);
     event(second?'control_double_jumped':'combat_burger_jumped');
    }
-   jumpBuffer-=dt;coyote=Math.max(0,coyote-dt);
    if(!grounded){
-    const beforeY=y;vy+=1360*dt;y+=vy*dt;
+    const vertical=advancePlayerGravity(y,vy,dt);const beforeY=vertical.previousY;y=vertical.y;vy=vertical.velocity;
     if(fallThrough&&y>fallThrough.y+14)fallThrough=undefined;
     if(vy>=0){
      let surface:Surface|undefined;

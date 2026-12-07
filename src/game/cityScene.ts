@@ -14,6 +14,7 @@ import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from './simulation/bossCombat.ts';
 import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
 import { resolveEnemyHit } from './simulation/combat.ts';
+import { advanceProjectile, projectileHitsPlayer, projectileHitsEnemy, isProjectileOutOfBounds } from './simulation/projectiles.ts';
 import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
 import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
@@ -707,12 +708,12 @@ export function createCityScene(app:Application,stage:Stage){
     if(e.type!=='boss' && dist<stats[e.type].w+14&&e.warn<=0&&Math.abs(y-e.y)<44)hurt(9);
    }
    for(let i=shots.length-1;i>=0;i--){
-    const b=shots[i];b.ttl-=dt;b.x+=b.dx*dt;b.y+=b.dy*dt;b.g.position.set(b.x,b.y);if(b.weapon!=='launcher'||isPizza())b.g.rotation+=dt*(b.dx<0?-8:8);
-    if(b.ttl>0){
-     if(b.enemy){if((zone<miniZone()||x>=current.left+2)&&Math.abs(b.x-x)<b.r+24&&b.y+b.r>y-70&&b.y-b.r<y-9){hurt(b.damage);b.ttl=0;}}
-     else for(const e of foes){const m=stats[e.type];if(!b.hits?.has(e)&&Math.abs(b.x-e.x)<m.w+b.r && b.y+b.r>e.y-m.h && b.y-b.r<e.y){hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}}
+    const b=shots[i],motion=advanceProjectile(b,dt);b.ttl=motion.ttl;b.x=motion.x;b.y=motion.y;b.g.position.set(b.x,b.y);if(b.weapon!=='launcher'||isPizza())b.g.rotation+=dt*(b.dx<0?-8:8);
+    if(motion.canCollide){
+     if(b.enemy){if(projectileHitsPlayer({x:b.x,y:b.y,radius:b.r},{x,y},zone<miniZone()||x>=current.left+2)){hurt(b.damage);b.ttl=0;}}
+     else for(const e of foes){const m=stats[e.type];if(projectileHitsEnemy({x:b.x,y:b.y,radius:b.r},{x:e.x,y:e.y,width:m.w,height:m.h},b.hits?.has(e)??false)){hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}}
     }
-    if(b.ttl<=0||b.y>FLOOR+25||b.y<75){b.g.destroy();shots.splice(i,1);}
+    if(b.ttl<=0||isProjectileOutOfBounds(b.y,FLOOR)){b.g.destroy();shots.splice(i,1);}
    }
    for(let i=drops.length-1;i>=0;i--){
     const a=drops[i];a.age+=dt;

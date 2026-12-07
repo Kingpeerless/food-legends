@@ -45,7 +45,7 @@ function walletChallengeMessage(token: string) {
         '',
         'Challenge token:',
         token,
-    ].join('\\n');
+    ].join('\n');
 }
 
 export default function WalletConnect() {
@@ -245,7 +245,7 @@ export default function WalletConnect() {
             </button>
             {onXLayer && <button className="wallet-btn" type="button" disabled={busy || challengeBusy}
                 onClick={() => void issueWalletBoundChallenge()}>
-                {challengeBusy ? 'PREPARING CHALLENGE…' : 'START BOSS CHALLENGE'}
+                {challengeBusy ? 'PREPARING CHALLENGE…' : 'SIGN BOSS CHALLENGE'}
             </button>}
             {challengeMessage && <span className="wallet-status" role="status">{challengeMessage}</span>}
         </>}

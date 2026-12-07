@@ -10,7 +10,8 @@
         "build": "npm run _build",
         "build:bundled": "cross-env RUNDOT_GAME_DISABLE_EMBEDDED_LIBS=true npm run _build",
         "preview": "vite preview",
-        "deploy": "npm run build && rundot deploy"
+        "deploy": "npm run build && rundot deploy",
+        "test:simulation": "node --experimental-strip-types --test tests/*.test.mjs"
     },
     "keywords": [
         "pixi",

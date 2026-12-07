@@ -17,6 +17,7 @@ import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingS
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
 import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
 import { requestSurvivalScoreToken, submitSurvivalScore } from './survivalLeaderboard.ts';
+import { FixedStepAccumulator } from './simulation/fixedStep.ts';
 
 export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop'|'survival';
 let receiver: ((action:Action, down:boolean, source:string)=>void)|undefined;
@@ -35,6 +36,7 @@ const tint={coin:0xffcd54,double:0xff916e,rapid:0xffdf62,health:0xfa7791,shield:
 const powers={double:'DOUBLE DAMAGE',rapid:'RAPID FIRE',health:'+32 HEALTH',shield:'SHIELD UP'};
 
 export function createCityScene(app:Application,stage:Stage){
+ const fixedStep = new FixedStepAccumulator();
  const root=stage.root, sky=skyline(), world=new Container(), actors=new Container(), projectiles=new Container(), effects=new Container(), gates=new Graphics();
  const city=scenery();let props=city, chapterIndex=0, chapter=chapters[0], routes=chapter.routes;
  root.addChild(sky,world);world.addChild(props.root,gates,actors,projectiles,effects);
@@ -253,6 +255,7 @@ export function createCityScene(app:Application,stage:Stage){
   clearMeteor();danger.clear();trails.clear();
  }
  function reset(playing:boolean,index=chapterIndex){
+  fixedStep.reset();
   const isSurvival=store.get().gameMode==='survival';
   switchChapter(index);emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
   x=isSurvival?routes[finalZone()].left+180:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
@@ -265,6 +268,7 @@ export function createCityScene(app:Application,stage:Stage){
  }
  function retryCheckpoint(){
   if(!checkpoint||store.get().mode!=='lost')return;
+  fixedStep.reset();
   const cp=checkpoint;
   emptyArena();clearInput();cache.visible=false;clearPerch();
   zone=finalZone();x=cp.x;y=FLOOR;vx=0;vy=0;facing=1;grounded=true;
@@ -453,7 +457,12 @@ export function createCityScene(app:Application,stage:Stage){
  });
  reset(false);
  function tick(t:Ticker){
-  const dt=Math.min(t.deltaMS/1000,.033),s=store.get();if(s.paused||s.stopped)return;
+  const s=store.get();
+  if(s.paused||s.stopped){fixedStep.reset();return;}
+  fixedStep.advance(t.deltaMS/1000,step);
+ }
+ function step(dt:number){
+  const s=store.get();if(s.paused||s.stopped)return;
   music.tick(audio,s.mode==='play'&&!s.muted&&s.music?(s.boss>0?6:chapterIndex):-1);
   clock+=dt;
   if(s.mode==='play'){

@@ -44,7 +44,7 @@ export default {
     }
 
     const input = body as Record<string, unknown>;
-    const claims = verifyGiantBarbellChallengeToken(input.challengeToken, secret);
+    const claims = await verifyGiantBarbellChallengeToken(input.challengeToken, secret);
     if (!claims) {
       return Response.json({ error: 'invalid_or_expired_challenge' }, { status: 401, headers });
     }

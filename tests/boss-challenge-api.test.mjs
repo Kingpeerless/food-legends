@@ -27,9 +27,9 @@ function request(method, body) {
   });
 }
 
-test('issued challenge binds a unique ID, expiry and fixed configuration', () => {
-  const first = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
-  const second = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+test('issued challenge binds a unique ID, expiry and fixed configuration', async () => {
+  const first = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  const second = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
   assert.notEqual(first.challengeId, second.challengeId);
   assert.equal(first.challenge, GIANT_BARBELL_CHALLENGE);
   assert.equal(first.replayVersion, BOSS_ENCOUNTER_REPLAY_VERSION);
@@ -44,23 +44,23 @@ test('issued challenge binds a unique ID, expiry and fixed configuration', () =>
   assert.ok(first.token.length < 2048);
 });
 
-test('challenge token accepts only the right secret and valid expiry', () => {
-  const issued = issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
-  assert.ok(verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_001_000));
-  assert.equal(verifyGiantBarbellChallengeToken(issued.token, 'wrong-secret-also-over-32-bytes', 1_800_000_001_000), null);
-  assert.equal(verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_000_000 + 16 * 60_000), null);
+test('challenge token accepts only the right secret and valid expiry', async () => {
+  const issued = await issueGiantBarbellChallenge(SECRET, 1_800_000_000_000);
+  assert.ok(await verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_001_000));
+  assert.equal(await verifyGiantBarbellChallengeToken(issued.token, 'wrong-secret-also-over-32-bytes', 1_800_000_001_000), null);
+  assert.equal(await verifyGiantBarbellChallengeToken(issued.token, SECRET, 1_800_000_000_000 + 16 * 60_000), null);
   const signatureStart = issued.token.indexOf('.') + 1;
   const firstSignatureChar = issued.token[signatureStart];
   const changedSignature = issued.token.slice(0, signatureStart)
     + (firstSignatureChar === 'A' ? 'B' : 'A')
     + issued.token.slice(signatureStart + 1);
-  assert.equal(verifyGiantBarbellChallengeToken(changedSignature, SECRET, 1_800_000_001_000), null);
-  assert.equal(verifyGiantBarbellChallengeToken('not-a-token', SECRET), null);
+  assert.equal(await verifyGiantBarbellChallengeToken(changedSignature, SECRET, 1_800_000_001_000), null);
+  assert.equal(await verifyGiantBarbellChallengeToken('not-a-token', SECRET), null);
 });
 
-test('weak secrets and invalid clocks cannot issue challenges', () => {
-  assert.throws(() => issueGiantBarbellChallenge('short'), /32 bytes/);
-  assert.throws(() => issueGiantBarbellChallenge(SECRET, -1), /issue time/);
+test('weak secrets and invalid clocks cannot issue challenges', async () => {
+  await assert.rejects(issueGiantBarbellChallenge('short'), /32 bytes/);
+  await assert.rejects(issueGiantBarbellChallenge(SECRET, -1), /issue time/);
 });
 
 test('issue endpoint refuses non-POST and missing secret', async () => {
@@ -86,7 +86,7 @@ test('issue endpoint returns a signed challenge without caching it', async () =>
     assert.equal(response.status, 201);
     assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
     const challenge = await response.json();
-    assert.ok(verifyGiantBarbellChallengeToken(challenge.token, SECRET));
+    assert.ok(await verifyGiantBarbellChallengeToken(challenge.token, SECRET));
     assert.equal(challenge.challenge, GIANT_BARBELL_CHALLENGE);
   } finally {
     if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
@@ -115,7 +115,7 @@ test('verification endpoint derives the win from replayed inputs', async () => {
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
     setSecret();
-    const challenge = issueGiantBarbellChallenge(SECRET);
+    const challenge = await issueGiantBarbellChallenge(SECRET);
     const replay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,
@@ -145,7 +145,7 @@ test('verification endpoint rejects client-supplied outcome fields', async () =>
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
     setSecret();
-    const challenge = issueGiantBarbellChallenge(SECRET);
+    const challenge = await issueGiantBarbellChallenge(SECRET);
     const invalidReplay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,

@@ -1,4 +1,5 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+declare const process: { env: Record<string, string | undefined> };
+
 import {
   BOSS_ENCOUNTER_REPLAY_VERSION,
   GIANT_BARBELL_CHALLENGE,
@@ -34,16 +35,57 @@ export interface IssuedGiantBarbellChallenge {
   configuration: typeof GIANT_BARBELL_CHALLENGE_CONFIGURATION;
 }
 
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 function hasStrongSecret(secret: unknown): secret is string {
-  return typeof secret === 'string' && Buffer.byteLength(secret, 'utf8') >= 32;
+  return typeof secret === 'string' && encoder.encode(secret).byteLength >= 32;
 }
 
-function encode(value: string): string {
-  return Buffer.from(value, 'utf8').toString('base64url');
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-function sign(payload: string, secret: string): Buffer {
-  return createHmac('sha256', secret).update(payload).digest();
+function decodeBase64Url(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  try {
+    const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+    const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='));
+    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  } catch {
+    return null;
+  }
+}
+
+async function importSigningKey(secret: string): Promise<CryptoKey> {
+  return globalThis.crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(encoder.encode(secret)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
+}
+
+async function sign(payload: string, secret: string): Promise<string> {
+  const key = await importSigningKey(secret);
+  const signature = await globalThis.crypto.subtle.sign('HMAC', key, toArrayBuffer(encoder.encode(payload)));
+  return encodeBase64Url(new Uint8Array(signature));
+}
+
+async function verifySignature(payload: string, signature: string, secret: string): Promise<boolean> {
+  const signatureBytes = decodeBase64Url(signature);
+  if (!signatureBytes || signatureBytes.byteLength !== 32) return false;
+  const key = await importSigningKey(secret);
+  return globalThis.crypto.subtle.verify('HMAC', key, toArrayBuffer(signatureBytes), toArrayBuffer(encoder.encode(payload)));
 }
 
 function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
@@ -70,29 +112,25 @@ function matchesCanonicalConfiguration(value: unknown): boolean {
     && levels.range === 0;
 }
 
-/**
- * Create a short-lived, signed challenge envelope.
- * The signature prevents clients from changing the challenge ID, expiry, or setup.
- */
-export function issueGiantBarbellChallenge(
+export async function issueGiantBarbellChallenge(
   secret: string,
   nowMilliseconds = Date.now(),
-): IssuedGiantBarbellChallenge {
+): Promise<IssuedGiantBarbellChallenge> {
   if (!hasStrongSecret(secret)) throw new Error('BOSS_CHALLENGE_SECRET must contain at least 32 bytes');
   if (!Number.isFinite(nowMilliseconds) || nowMilliseconds < 0) throw new RangeError('Invalid challenge issue time');
 
   const issuedAt = Math.floor(nowMilliseconds / 1000);
   const claims: GiantBarbellChallengeClaims = {
     v: 1,
-    challengeId: randomUUID(),
+    challengeId: globalThis.crypto.randomUUID(),
     challenge: GIANT_BARBELL_CHALLENGE,
     issuedAt,
     expiresAt: issuedAt + GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
     replayVersion: BOSS_ENCOUNTER_REPLAY_VERSION,
     configuration: GIANT_BARBELL_CHALLENGE_CONFIGURATION,
   };
-  const payload = encode(JSON.stringify(claims));
-  const token = `${payload}.${sign(payload, secret).toString('base64url')}`;
+  const payload = encodeBase64Url(encoder.encode(JSON.stringify(claims)));
+  const token = `${payload}.${await sign(payload, secret)}`;
 
   return {
     challengeId: claims.challengeId,
@@ -106,15 +144,14 @@ export function issueGiantBarbellChallenge(
 }
 
 /**
- * Validate a server-signed challenge without trusting client-supplied config.
- * Tokens are stateless and reusable until expiry; one-time consumption requires
- * a persistent nonce store or an on-chain claim nonce in the later claim phase.
+ * Tokens are stateless and reusable until expiry. Single-use consumption requires
+ * a persistent nonce store or a replay-protected on-chain claim nonce.
  */
-export function verifyGiantBarbellChallengeToken(
+export async function verifyGiantBarbellChallengeToken(
   token: unknown,
   secret: string,
   nowMilliseconds = Date.now(),
-): GiantBarbellChallengeClaims | null {
+): Promise<GiantBarbellChallengeClaims | null> {
   if (!hasStrongSecret(secret)
     || typeof token !== 'string'
     || token.length > 2048
@@ -124,20 +161,13 @@ export function verifyGiantBarbellChallengeToken(
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, providedSignature] = parts;
-  if (!/^[A-Za-z0-9_-]+$/.test(payload) || !/^[A-Za-z0-9_-]{43}$/.test(providedSignature)) return null;
-
-  let signature: Buffer;
-  try {
-    signature = Buffer.from(providedSignature, 'base64url');
-  } catch {
-    return null;
-  }
-  const expectedSignature = sign(payload, secret);
-  if (signature.length !== expectedSignature.length || !timingSafeEqual(signature, expectedSignature)) return null;
+  const payloadBytes = decodeBase64Url(payload);
+  if (!payloadBytes || !/^[A-Za-z0-9_-]{43}$/.test(providedSignature)) return null;
+  if (!(await verifySignature(payload, providedSignature, secret))) return null;
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    parsed = JSON.parse(decoder.decode(payloadBytes));
   } catch {
     return null;
   }
@@ -161,10 +191,4 @@ export function verifyGiantBarbellChallengeToken(
     || expiresAt <= now
     || expiresAt !== issuedAt + GIANT_BARBELL_CHALLENGE_TTL_SECONDS) return null;
 
-  return claims as unknown as GiantBarbellChallengeClaims;
-}
-
-export function getBossChallengeSecret(): string | null {
-  const secret = process.env.BOSS_CHALLENGE_SECRET;
-  return hasStrongSecret(secret) ? secret : null;
-}
+  return claims as unknown as GiantBarbellChall

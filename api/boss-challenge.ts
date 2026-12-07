@@ -26,7 +26,7 @@ export default {
     }
 
     try {
-      const challenge = issueGiantBarbellChallenge(secret);
+      const challenge = await issueGiantBarbellChallenge(secret);
       return Response.json(challenge, { status: 201, headers });
     } catch {
       return Response.json(

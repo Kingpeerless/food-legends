@@ -66,7 +66,7 @@ export function getWalletChallengeMessage(token: string): string {
     '',
     'Challenge token:',
     token,
-  ].join('\\n');
+  ].join('\n');
 }
 
 function encodeBase64Url(bytes: Uint8Array): string {

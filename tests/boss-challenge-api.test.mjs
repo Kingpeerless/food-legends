@@ -126,7 +126,6 @@ test('issue endpoint returns a signed challenge without caching it', async () =>
   try {
     setSecret();
     useMemoryChallengeStore();
-    useMemoryChallengeStore();
     const response = await issueHandler.fetch(request('POST', { walletAddress: account.address }));
     assert.equal(response.status, 201);
     assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
@@ -152,6 +151,28 @@ test('verification endpoint rejects malformed requests and invalid tokens', asyn
       replay: {},
     }));
     assert.equal(response.status, 401);
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('verification rejects a valid signature from a different wallet', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  useMemoryChallengeStore();
+  try {
+    setSecret();
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+    const otherAccount = privateKeyToAccount('0x' + '2'.repeat(64));
+    const wrongSignature = await otherAccount.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token,
+      walletSignature: wrongSignature,
+      replay: {},
+    }));
+    assert.equal(response.status, 403);
+    assert.equal((await response.json()).error, 'wallet_signature_mismatch');
   } finally {
     if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
     else process.env.BOSS_CHALLENGE_SECRET = previous;

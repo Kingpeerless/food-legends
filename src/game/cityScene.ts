@@ -11,7 +11,7 @@ import { fry, makeFries } from './friesArt.ts';
 import { createMusic } from './music.ts';
 import { fireDelay, reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
-import { bossTiming } from './bossTiming.ts';
+import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from './simulation/bossCombat.ts';
 import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
 import { resolveEnemyHit } from './simulation/combat.ts';
 import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
@@ -638,22 +638,20 @@ export function createCityScene(app:Application,stage:Stage){
      if(e.warn<=0){
       if(e.type==='boss'){
        const kind=attack(e.pattern);
-       if(kind==='shockwave'){bullet(e.x+e.face*64,FLOOR-13,e.face*435,0,19,true,20);bullet(e.x-e.face*43,FLOOR-13,-e.face*360,0,16,true,15);puff(e.x,FLOOR-6,0xf8ae87,15,180);shake=10;}
-       else if(kind==='plates'){for(let j=0;j<3;j++)bullet(e.x+e.face*63,e.y-48-j*36,e.face*(310+j*28),0,15,true,12);}
-       else if(kind==='charge'){e.dash=isMini()?.73:.88;sound(210,72,.26,'triangle',.064);}
-       else if(kind==='belt'){for(let j=0;j<2;j++)bullet(e.x+e.face*(68-j*72),FLOOR-12,e.face*465,0,15,true,16);}
-       else if(kind==='pincer'){bullet(current.left+14,FLOOR-10,420,0,19,true,19);bullet(current.right-14,FLOOR-10,-420,0,19,true,19);}
-       else if(kind==='spray'){
-        for(let j=-2;j<=2;j++)bullet(e.x+e.face*60,e.y-71,e.face*340,340*e.aimSlope+j*57,14,true,12);
-       }
-       else if(kind==='sludge'){for(const px of plateMarks){bullet(px,FLOOR,0,-355,17,true,21);puff(px,FLOOR,0xd5de7b,7,155);}}
-       else {for(const px of plateMarks)bullet(px,220,0,390,17,true,19);}
+       const resolution=resolveBossAttack({
+        attack:kind,pattern:e.pattern,attacks:attacks(),difficulty:s.difficulty,phase:bossPhase,miniboss:isMini(),
+        bossX:e.x,bossY:e.y,face:e.face,floor:FLOOR,arenaLeft:current.left,arenaRight:current.right,
+        plateMarks,aimSlope:e.aimSlope,
+       });
+       for(const shot of resolution.projectiles)bullet(shot.x,shot.y,shot.dx,shot.dy,shot.damage,true,shot.radius);
+       if(kind==='shockwave'){puff(e.x,FLOOR-6,0xf8ae87,15,180);shake=10;}
+       else if(kind==='charge')sound(210,72,.26,'triangle',.064);
+       else if(kind==='sludge')for(const px of plateMarks)puff(px,FLOOR,0xd5de7b,7,155);
        store.patch({bossWarning:''});plateMarks=[];
        event('combat_boss_attack',{pattern:kind,phase:bossPhase,miniboss:isMini(),chapter:chapterIndex+1});
-       e.pattern=(e.pattern+1)%(isMini()||bossPhase===2?attacks().length:attacks().length-1);
-       const timing=bossTiming(kind,s.difficulty,bossPhase);
-       e.recovery=kind==='charge'?0:timing.recovery;
-       e.wait=timing.recovery+timing.gap;
+       e.pattern=resolution.nextPattern;
+       e.recovery=resolution.recovery;
+       e.wait=resolution.wait;
       }else if(e.shotReady){
        const fx=e.x+e.face*28,fy=e.y-40, speed=(e.type==='treadmill'?405:e.type==='kettle'?350:318)/Math.hypot(1,e.aimSlope);
        bullet(fx,fy,e.face*speed,e.aimSlope*speed,e.type==='treadmill'?12:e.type==='kettle'?13:8,true,e.type==='kettle'?13:9);
@@ -667,7 +665,7 @@ export function createCityScene(app:Application,stage:Stage){
     } else if(e.dash>0){
      e.dash-=dt;
      if(e.dash<=0){
-      if(arenaBoss){const timing=bossTiming('charge',s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=e.recovery+timing.gap;}
+      if(arenaBoss){const timing=resolveBossDashRecovery(s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=timing.wait;}
       else e.recovery=.78;
      }
      e.x+=e.face*(arenaBoss?(isMini()?510:640):385)*dt;
@@ -694,17 +692,15 @@ export function createCityScene(app:Application,stage:Stage){
        e.aimSlope=clamp(dy/Math.max(31,dx*e.face),-2.1,2.1);sound(230,380,.11,'triangle',.035);
       }
       if(e.type==='boss'){
-      const kind=attack(e.pattern);
-      e.warn=e.windup=bossTiming(kind,s.difficulty,bossPhase).warning;
-      if(kind==='spray'){
-       const target=x+lead, muzzle=e.x+e.face*60;
-       e.aimSlope=clamp((y-42-(e.y-71))/Math.max(65,Math.abs(target-muzzle)),-.56,.48);
-      }
-      if(kind==='falling'||kind==='sludge'){
-       const px=clamp(x+vx*.24,current.left+124,current.right-124);plateMarks=[px-102,px,px+102];
-       if(!isMini()&&bossPhase===2&&!story)plateMarks.push(clamp(px+(vx>=0?1:-1)*202,current.left+20,current.right-20));
-      }
-      store.patch({bossWarning:warnings[kind]});playBossWarning(kind);
+      const preparation=prepareBossAttack({
+       attacks:attacks(),pattern:e.pattern,difficulty:s.difficulty,phase:bossPhase,miniboss:isMini(),story,
+       bossX:e.x,bossY:e.y,face:e.face,playerX:x,playerY:y,playerVelocity:vx,
+       arenaLeft:current.left,arenaRight:current.right,
+      });
+      e.warn=e.windup=preparation.warning;
+      e.aimSlope=preparation.aimSlope;
+      plateMarks=preparation.plateMarks;
+      store.patch({bossWarning:warnings[preparation.attack]});playBossWarning(preparation.attack);
      }}
     }
     e.x=clamp(e.x,(arenaBoss?current.left:routes[0].left)+32,current.right-34);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { setActiveWalletSession } from '../game/walletSession.ts';
 
 const X_LAYER_CHAIN_ID = '0xc4'; // X Layer mainnet (196)
 const X_LAYER = {
@@ -59,6 +60,14 @@ export default function WalletConnect() {
     const [signedChallenge, setSignedChallenge] = useState<Record<string, unknown> | null>(null);
     const [error, setError] = useState('');
     const manualWalletAction = useRef(false);
+    useEffect(() => {
+        setActiveWalletSession(provider && address
+            ? { provider, address: address.toLowerCase(), chainId }
+            : null);
+    }, [provider, address, chainId]);
+
+    useEffect(() => () => setActiveWalletSession(null), []);
+
 
     useEffect(() => {
         const found = new Map<string, ProviderDetail>();

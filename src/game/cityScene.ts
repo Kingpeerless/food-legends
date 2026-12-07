@@ -338,7 +338,7 @@ export function createCityScene(app:Application,stage:Stage){
   const isBossChallenge=bossChallengeMode&&Boolean(activeBossChallenge);
   switchChapter(index);
   if(isBossChallenge)routes=[{left:140,right:1012,wave:['boss']}];
-  emptyArena();checkpoint=undefined;clearPerch();if(!isBossChallenge){prepareObjective();prepareStashes();}
+  emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
   x=isSurvival?routes[finalZone()].left+180:isBossChallenge?250:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival||isBossChallenge?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
   clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;bossEncounterActive=false;bossEncounterTookDamage=false;
   survivalWave=0;survivalScore=0;survivalKills=0;survivalDurationShown=-1;survivalSession=undefined;

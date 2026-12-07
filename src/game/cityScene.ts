@@ -9,7 +9,7 @@ import { chapters, dispatches, objectives, radioBoss, warnings, type Attack } fr
 import { difficulty, heroes } from './options.ts';
 import { fry, makeFries } from './friesArt.ts';
 import { createMusic } from './music.ts';
-import { reachBonus, weapons, type Weapon } from './arsenal.ts';
+import { emptyArsenal, reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from './simulation/bossCombat.ts';
 import { enemyHealth, receivedDamage } from './combatDamage.ts';
@@ -25,8 +25,10 @@ import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShie
 import { requestSurvivalScoreToken, submitSurvivalScore } from './survivalLeaderboard.ts';
 import { FixedStepAccumulator } from './simulation/fixedStep.ts';
 import { ReplayRecorder, copyRunReplay, type ReplayOutcomeHint, type ReplayRunConfig, type ReplayControlAction, type RunReplay } from './simulation/replay.ts';
+import { BOSS_ENCOUNTER_MAX_TICKS, BOSS_ENCOUNTER_REPLAY_VERSION, GIANT_BARBELL_CHALLENGE, type BossEncounterInputFrame, type BossEncounterReplay } from './simulation/bossEncounter.ts';
 
 export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop'|'survival';
+type WalletBoundBossChallenge = { challengeId: string; challengeToken: string; walletAddress: string; walletSignature: string };
 
 let lastCompletedReplay: RunReplay | undefined;
 export function getLastRunReplay(): RunReplay | undefined {
@@ -50,6 +52,8 @@ const powers={double:'DOUBLE DAMAGE',rapid:'RAPID FIRE',health:'+32 HEALTH',shie
 export function createCityScene(app:Application,stage:Stage){
  const fixedStep = new FixedStepAccumulator();
  let simulationTick=0, replayRecorder:ReplayRecorder|undefined;
+ let bossChallengeMode=false, activeBossChallenge:WalletBoundBossChallenge|undefined;
+ let bossChallengeFrames:BossEncounterInputFrame[]=[], bossChallengeFramesOverflowed=false, bossChallengeVerificationBusy=false;
  const root=stage.root, sky=skyline(), world=new Container(), actors=new Container(), projectiles=new Container(), effects=new Container(), gates=new Graphics();
  const city=scenery();let props=city, chapterIndex=0, chapter=chapters[0], routes=chapter.routes;
  root.addChild(sky,world);world.addChild(props.root,gates,actors,projectiles,effects);
@@ -257,6 +261,43 @@ export function createCityScene(app:Application,stage:Stage){
   replayRecorder=new ReplayRecorder(runId,config);
  }
  function replayTick(){return simulationTick+1;}
+ function bossChallengeStatus(status:string,message:string,extra:Record<string,unknown>={}) {
+  window.dispatchEvent(new CustomEvent('food-legends:boss-challenge-status',{detail:{status,message,...extra}}));
+ }
+ async function verifyBossChallengeRun(){
+  const challenge=activeBossChallenge;
+  if(!challenge||bossChallengeVerificationBusy)return;
+  bossChallengeVerificationBusy=true;
+  bossChallengeStatus('verifying','Boss defeated. Verifying the recorded challenge with the server…');
+  if(bossChallengeFramesOverflowed||bossChallengeFrames.length===0){
+   bossChallengeVerificationBusy=false;
+   bossChallengeStatus('rejected','This run exceeded the supported replay length. Start a fresh challenge.');
+   return;
+  }
+  const replay:BossEncounterReplay={
+   version:BOSS_ENCOUNTER_REPLAY_VERSION,
+   challenge:GIANT_BARBELL_CHALLENGE,
+   frames:bossChallengeFrames.map(frame=>({...frame})),
+  };
+  try{
+   const response=await fetch('/api/boss-challenge-verify',{
+    method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
+    body:JSON.stringify({challengeToken:challenge.challengeToken,walletSignature:challenge.walletSignature,replay}),
+   });
+   const result=await response.json() as Record<string,unknown>;
+   if(!response.ok)throw new Error(typeof result.error==='string'?result.error:'Challenge verification failed.');
+   if(result.verified===true){
+    activeBossChallenge=undefined;bossChallengeMode=false;
+    bossChallengeStatus('verified','Verified Giant Barbell victory. The server accepted this wallet-bound run.',{result});
+   }else{
+    bossChallengeStatus('rejected','The server did not verify this run. You can retry with the same signed challenge.',{result});
+   }
+  }catch(error){
+   const message=error instanceof Error?error.message:'Could not contact the challenge verifier.';
+   const unavailable=message.includes('invalid_or_expired_challenge')||message.includes('challenge_already_used');
+   bossChallengeStatus(unavailable?'expired':'error',message);
+  }finally{bossChallengeVerificationBusy=false;}
+ }
  function recordControl(action:Action,down:boolean,source:string){
   if(action==='left'||action==='right'||action==='jump'||action==='fire'){
    replayRecorder?.recordControl(replayTick(),action as ReplayControlAction,down,source);
@@ -294,15 +335,23 @@ export function createCityScene(app:Application,stage:Stage){
  function reset(playing:boolean,index=chapterIndex){
   fixedStep.reset();
   const isSurvival=store.get().gameMode==='survival';
-  switchChapter(index);emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
-  x=isSurvival?routes[finalZone()].left+180:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
+  const isBossChallenge=bossChallengeMode&&Boolean(activeBossChallenge);
+  switchChapter(index);
+  if(isBossChallenge)routes=[{left:112,right:1040,wave:['boss']}];
+  emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
+  x=isSurvival?routes[finalZone()].left+180:isBossChallenge?250:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival||isBossChallenge?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
   clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;bossEncounterActive=false;bossEncounterTookDamage=false;
   survivalWave=0;survivalScore=0;survivalKills=0;survivalDurationShown=-1;survivalSession=undefined;
   world.position.set(0);sky.x=0;held.clear();aim=undefined;
   store.patch({score:0,hp:startingHealth(),coins:0,charge:0,chapter:chapterIndex,zone,mode:playing?'play':'ready',stopped:false,boss:-1,bossPhase:0,bossWarning:'',bossGuard:false,kills:0,runSeconds:0,powers:'',cue:'',radio:'',objective:'defend',checkpoint:false,elevated:false,survival:{wave:0,score:0,enemiesDefeated:0,duration:0,submissionStatus:'idle',submissionMessage:''}});
-  if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
+  if(isBossChallenge){
+   addEnemy('boss',892,0);spawned=1;bossPhase=1;bossEncounterActive=true;bossEncounterTookDamage=false;
+   setGate();store.patch({boss:1,bossPhase:1,objective:'defend'});
+   bossChallengeFrames=[];bossChallengeFramesOverflowed=false;bossChallengeVerificationBusy=false;
+   if(playing){event('combat_boss_encountered',{chapter:1,boss:'Giant Barbell',challenge:true});notice('GIANT BARBELL CHALLENGE');}
+  }else if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
   else{addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}}
-  if(playing)beginReplay();else finishReplay('abandoned');
+  if(playing){if(isBossChallenge){lastCompletedReplay=undefined;simulationTick=0;}else beginReplay();}else finishReplay('abandoned');
  }
  function retryCheckpoint(){
   if(!checkpoint||store.get().mode!=='lost')return;
@@ -336,6 +385,11 @@ export function createCityScene(app:Application,stage:Stage){
   if(store.get().gameMode==='survival'){
    const duration=Math.floor(clock);store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:survivalKills,runSeconds:duration,survival:{...store.get().survival,score:survivalScore,enemiesDefeated:survivalKills,duration}});
    event('survival_run_ended',{score:survivalScore,wave:survivalWave,enemiesDefeated:survivalKills,duration});submitEndedSurvivalRun();
+   sound(190,48,.44,'triangle',.09);return;
+  }
+  if(bossChallengeMode&&activeBossChallenge){
+   store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:0,runSeconds:Math.floor(clock)});
+   bossChallengeStatus('lost','You were defeated. Retry the same signed Giant Barbell challenge from the wallet control.');
    sound(190,48,.44,'triangle',.09);return;
   }
   if(win){
@@ -397,9 +451,16 @@ export function createCityScene(app:Application,stage:Stage){
     pickup('health',e.x+20,FLOOR-25,35);pickup('shield',e.x-24,FLOOR-25,-40);
     event('combat_miniboss_defeated',{chapter:chapterIndex+1,boss:chapter.mini.name});notice('MINIBOSS DOWN · BOSS GATE OPEN',3.7);
    }else{
+    finishReplay('boss_defeated');
+    if(bossChallengeMode&&activeBossChallenge){
+     bossEncounterActive=false;victoryTimer=0;
+     store.patch({boss:0,bossWarning:'',bossGuard:false,mode:'won'});
+     notice('BOSS DOWN · VERIFYING RUN',2);
+     void verifyBossChallengeRun();
+     return;
+    }
     const s=store.get(),achievementProgress=recordMainBossVictory(s.achievementProgress,bossEncounterActive&&!bossEncounterTookDamage);
     if(achievementProgress!==s.achievementProgress){store.patch({achievementProgress});progressChanged(true);}
-    finishReplay('boss_defeated');
     bossEncounterActive=false;victoryTimer=1.55;store.patch({bossWarning:'',bossGuard:false});notice(chapter.boss.toUpperCase()+' DOWN!',1.55);
    }
    return;
@@ -466,7 +527,7 @@ export function createCityScene(app:Application,stage:Stage){
   const s=store.get(); if(s.paused||s.shopOpen)return;unlock();
   if(a==='mute'){store.patch({muted:!s.muted});event('audio_toggled',{muted:!s.muted});return;}
   if(a==='pause'){if(s.mode==='play'){clearInput();store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
-  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
+  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(bossChallengeMode){bossChallengeMode=false;activeBossChallenge=undefined;bossChallengeFrames=[];}if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
   if(a==='survival'&&s.mode==='ready'){store.patch({gameMode:'survival'});reset(true);return;}
   if(a==='chapter'){
    const index=Number(source);
@@ -481,7 +542,7 @@ export function createCityScene(app:Application,stage:Stage){
   if(s.mode==='lost'||s.mode==='won')return;
   if(s.mode==='ready'){if(a==='drop')return;reset(true);}
   if(a==='auto'){const auto=!store.get().auto;store.patch({auto});replayRecorder?.recordAuto(replayTick(),auto);event('combat_autofire_toggled',{enabled:auto});return;}
-  if(a==='blast'){if(blast())replayRecorder?.recordAction(replayTick(),'blast');return;}
+  if(a==='blast'){if(!bossChallengeMode&&blast())replayRecorder?.recordAction(replayTick(),'blast');return;}
   if(a==='drop'){
    if(landed){fallThrough=landed;landed=undefined;grounded=false;coyote=0;vy=70;y+=3;store.patch({elevated:false});replayRecorder?.recordAction(replayTick(),'drop');event('control_platform_dropped');}
    return;
@@ -496,7 +557,7 @@ export function createCityScene(app:Application,stage:Stage){
  const keydown=(e:KeyboardEvent)=>{if(store.get().shopOpen)return;const a=binds[e.code];if(!a||e.altKey||e.ctrlKey||e.metaKey||(e.target instanceof HTMLButtonElement && (e.code==='Space'||e.code==='Enter')))return;e.preventDefault();if(!e.repeat)act(a,true,e.code);};
  const keyup=(e:KeyboardEvent)=>{const a=binds[e.code];if(a)act(a,false,e.code);};
  const point=(e:FederatedPointerEvent)=>{const p=root.toLocal(e.global);return {x:p.x+camera,y:p.y};};
- const updateMouseAim=(e:FederatedPointerEvent)=>{if(!held.has('mouse'))return;aim=point(e);replayRecorder?.recordAim(replayTick(),aim.x,aim.y);};
+ const updateMouseAim=(e:FederatedPointerEvent)=>{if(bossChallengeMode||!held.has('mouse'))return;aim=point(e);replayRecorder?.recordAim(replayTick(),aim.x,aim.y);};
  root.on('pointerdown',(e:FederatedPointerEvent)=>{if(e.pointerType==='mouse'&&e.button===0){act('fire',true,'mouse');updateMouseAim(e);}});
  root.on('globalpointermove',updateMouseAim);
  const releaseMouse=()=>{act('fire',false,'mouse');if(fireBuffer<=0)aim=undefined;};
@@ -508,6 +569,22 @@ export function createCityScene(app:Application,stage:Stage){
   if(s.paused||s.stopped||s.muted||!s.music||s.mode!=='play')music.stop();
   if(s.paused||s.stopped||s.muted||!s.bossWarning)stopBossWarning();
  });
+ const startBossChallenge=(event:Event)=>{
+  const detail=(event as CustomEvent<Record<string,unknown>>).detail;
+  if(!detail||typeof detail.challengeId!=='string'||typeof detail.challengeToken!=='string'
+   ||detail.challengeToken.length>4096||typeof detail.walletAddress!=='string'
+   ||typeof detail.walletSignature!=='string'||!/^0x[0-9a-fA-F]{130}$/.test(detail.walletSignature))return;
+  if(replayRecorder)finishReplay('abandoned');
+  activeBossChallenge={
+   challengeId:detail.challengeId,challengeToken:detail.challengeToken,
+   walletAddress:detail.walletAddress.toLowerCase(),walletSignature:detail.walletSignature,
+  };
+  bossChallengeMode=true;
+  store.patch({gameMode:'campaign',hero:'burger',difficulty:'arcade',weapon:'standard',arsenal:emptyArsenal,auto:false,paused:false,stopped:false});
+  bossChallengeStatus('starting','Starting the fixed Burger / Standard / Arcade Giant Barbell challenge.');
+  reset(true,0);
+ };
+ window.addEventListener('food-legends:boss-challenge-start',startBossChallenge);
  reset(false);
  function tick(t:Ticker){
   const s=store.get();
@@ -521,6 +598,11 @@ export function createCityScene(app:Application,stage:Stage){
   clock+=dt;
   if(s.mode==='play'){
    const move=Number([...held.values()].includes('right'))-Number([...held.values()].includes('left'));
+   if(bossChallengeMode&&activeBossChallenge){
+    if(bossChallengeFrames.length<BOSS_ENCOUNTER_MAX_TICKS){
+     bossChallengeFrames.push({move:move as -1|0|1,jump:[...held.values()].includes('jump'),fire:s.auto||[...held.values()].includes('fire')});
+    }else bossChallengeFramesOverflowed=true;
+   }
    const route=routes[zone];const current=route;const last=zone===finalZone();
    if(move)facing=move;
    const heroSpeedOffset=isPizza()?-18:isFries()?35:0;
@@ -820,5 +902,5 @@ export function createCityScene(app:Application,stage:Stage){
   for(const e of foes){e.root.position.set(e.x,e.y);e.shadow.position.set(e.x,(e.perch?.y??FLOOR)+1);e.shadow.alpha=e.hop?.23:.56;e.body.scale.x=e.face===1?-1:1;e.body.y=-Math.abs(Math.sin(clock*(e.type==='boss'?6:13)+e.x*.03))*(e.warn>0?2:4);e.body.rotation=e.warn>0?Math.sin(clock*27)*.037:e.dash>0?e.face*.19:Math.sin(clock*8+e.x*.025)*.038;}
  }
  app.ticker.add(tick);
- return {destroy(){finishReplay('abandoned');music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
+ return {destroy(){finishReplay('abandoned');music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('food-legends:boss-challenge-start',startBossChallenge);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
 }

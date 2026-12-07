@@ -42,4 +42,36 @@ test('limits work per frame and preserves remaining whole ticks', () => {
     assert.equal(clock.pendingSteps, 0);
 });
 
-test('ignores negative and non-¶»§q«^
+test('ignores negative and non-finite frame deltas', () => {
+    const clock = new FixedStepAccumulator();
+    let ticks = 0;
+
+    for (const delta of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        assert.equal(clock.advance(delta, () => { ticks += 1; }), 0);
+    }
+
+    assert.equal(ticks, 0);
+    assert.equal(clock.pendingSeconds, 0);
+});
+
+test('reset clears queued simulation time', () => {
+    const clock = new FixedStepAccumulator();
+    clock.advance(0.25, () => {});
+    assert.equal(clock.pendingSteps, 7);
+
+    clock.reset();
+
+    assert.equal(clock.pendingSeconds, 0);
+    assert.equal(clock.pendingSteps, 0);
+    assert.equal(clock.advance(0, () => assert.fail('reset must leave no queued tick')), 0);
+});
+
+test('clamps an unusually large browser delta to 250 ms', () => {
+    const clock = new FixedStepAccumulator();
+    let ticks = 0;
+    const steps = clock.advance(10, () => { ticks += 1; });
+
+    assert.equal(steps, MAX_STEPS_PER_FRAME);
+    assert.equal(ticks, MAX_STEPS_PER_FRAME);
+    assert.equal(clock.pendingSteps, 7);
+});

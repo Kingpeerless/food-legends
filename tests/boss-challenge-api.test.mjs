@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import issueHandler from '../api/boss-challenge.ts';
 import verifyHandler from '../api/boss-challenge-verify.ts';
+import { setChallengeStoreAdapterForTests, persistIssuedChallenge } from '../server/bossChallengeStore.ts';
 import {
   GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
   issueGiantBarbellChallenge,
@@ -17,6 +18,35 @@ const originalSecret = process.env.BOSS_CHALLENGE_SECRET;
 
 function setSecret(value = SECRET) {
   process.env.BOSS_CHALLENGE_SECRET = value;
+}
+
+test.afterEach(() => setChallengeStoreAdapterForTests(null));
+
+function useMemoryChallengeStore() {
+  const rows = new Map();
+  setChallengeStoreAdapterForTests({
+    async persistIssuedChallenge(id, token, issuedAt, expiresAt) {
+      rows.set(id, { token, issuedAt, expiresAt, status: 'issued', attempts: 0 });
+    },
+    async claimChallenge(id, token) {
+      const row = rows.get(id);
+      if (!row || row.token !== token) return { claimed: false, reason: 'not_found' };
+      if (row.expiresAt * 1000 <= Date.now()) return { claimed: false, reason: 'expired' };
+      if (row.status === 'consumed') return { claimed: false, reason: 'consumed' };
+      if (row.status === 'processing') return { claimed: false, reason: 'busy' };
+      if (row.status === 'locked' || row.attempts >= 5) return { claimed: false, reason: 'attempt_limit' };
+      row.status = 'processing';
+      row.attempts += 1;
+      return { claimed: true, attempts: row.attempts };
+    },
+    async finishChallenge(id, succeeded) {
+      const row = rows.get(id);
+      if (!row || row.status !== 'processing') return false;
+      row.status = succeeded ? 'consumed' : row.attempts >= 5 ? 'locked' : 'issued';
+      return true;
+    },
+  });
+  return rows;
 }
 
 function request(method, body) {
@@ -82,6 +112,7 @@ test('issue endpoint returns a signed challenge without caching it', async () =>
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
     setSecret();
+    useMemoryChallengeStore();
     const response = await issueHandler.fetch(request('POST'));
     assert.equal(response.status, 201);
     assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
@@ -115,7 +146,9 @@ test('verification endpoint derives the win from replayed inputs', async () => {
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
     setSecret();
+    useMemoryChallengeStore();
     const challenge = await issueGiantBarbellChallenge(SECRET);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.issuedAt, challenge.expiresAt);
     const replay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,
@@ -135,6 +168,9 @@ test('verification endpoint derives the win from replayed inputs', async () => {
     assert.equal(result.verified, true);
     assert.equal(result.result.status, 'won');
     assert.ok(result.result.playerHealth > 0);
+    const replayed = await verifyHandler.fetch(request('POST', { challengeToken: challenge.token, replay }));
+    assert.equal(replayed.status, 409);
+    assert.equal((await replayed.json()).error, 'challenge_already_used');
   } finally {
     if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
     else process.env.BOSS_CHALLENGE_SECRET = previous;
@@ -145,7 +181,9 @@ test('verification endpoint rejects client-supplied outcome fields', async () =>
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
     setSecret();
+    useMemoryChallengeStore();
     const challenge = await issueGiantBarbellChallenge(SECRET);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.issuedAt, challenge.expiresAt);
     const invalidReplay = {
       version: BOSS_ENCOUNTER_REPLAY_VERSION,
       challenge: GIANT_BARBELL_CHALLENGE,

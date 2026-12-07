@@ -10,6 +10,9 @@ import { useStore } from '../state/store.ts';
 import LoadingScreen from './LoadingScreen.tsx';
 
 import Hud from './Hud.tsx';
+import '../styles/walletChallenge.css';
+import BossLeaderboard from './BossLeaderboard.tsx';
+import SurvivalScoreSubmitter from './SurvivalScoreSubmitter.tsx';
 import GameCanvas from '../game/GameCanvas.tsx';
 
 export default function App() {
@@ -21,6 +24,8 @@ export default function App() {
                 <div className="absolute inset-0">
                     <GameCanvas />
                     <Hud />
+                    <BossLeaderboard />
+                    <SurvivalScoreSubmitter />
                 </div>
             )}
         </div>

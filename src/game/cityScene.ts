@@ -9,16 +9,31 @@ import { chapters, dispatches, objectives, radioBoss, warnings, type Attack } fr
 import { difficulty, heroes } from './options.ts';
 import { fry, makeFries } from './friesArt.ts';
 import { createMusic } from './music.ts';
-import { fireDelay, reachBonus, weapons, type Weapon } from './arsenal.ts';
+import { emptyArsenal, reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
-import { bossTiming } from './bossTiming.ts';
-import { bossDamage, enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
+import { prepareBossAttack, resolveBossAttack, resolveBossDashRecovery } from './simulation/bossCombat.ts';
+import { enemyHealth, receivedDamage } from './combatDamage.ts';
+import { resolveEnemyHit } from './simulation/combat.ts';
+import { resolveBossHit } from './simulation/bossHit.ts';
+import { resolvePlayerFiring } from './simulation/playerFiring.ts';
+import { advanceProjectile, projectileHitsPlayer, projectileHitsEnemy, isProjectileOutOfBounds } from './simulation/projectiles.ts';
+import { advanceBossDash, advanceBossPursuit } from './simulation/bossMovement.ts';
+import { advancePlayerHorizontal, advancePlayerGravity, resolvePlayerJump } from './simulation/playerMotion.ts';
 import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
 import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
 import { requestSurvivalScoreToken, submitSurvivalScore } from './survivalLeaderboard.ts';
+import { FixedStepAccumulator } from './simulation/fixedStep.ts';
+import { ReplayRecorder, copyRunReplay, type ReplayOutcomeHint, type ReplayRunConfig, type ReplayControlAction, type RunReplay } from './simulation/replay.ts';
+import { BOSS_ENCOUNTER_MAX_TICKS, BOSS_ENCOUNTER_REPLAY_VERSION, GIANT_BARBELL_CHALLENGE, type BossEncounterInputFrame, type BossEncounterReplay } from './simulation/bossEncounter.ts';
 
 export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop'|'survival';
+type WalletBoundBossChallenge = { challengeId: string; challengeToken: string; walletAddress: string; walletSignature: string };
+
+let lastCompletedReplay: RunReplay | undefined;
+export function getLastRunReplay(): RunReplay | undefined {
+ return lastCompletedReplay ? copyRunReplay(lastCompletedReplay) : undefined;
+}
 let receiver: ((action:Action, down:boolean, source:string)=>void)|undefined;
 export const control = (action:Action, down=true, source='hud') => receiver?.(action,down,source);
 const binds: Record<string,Action>={ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right',ArrowUp:'jump',KeyW:'jump',Space:'jump',ArrowDown:'drop',KeyS:'drop',KeyJ:'fire',KeyX:'fire',KeyF:'auto',KeyE:'blast',Enter:'start',Escape:'pause',KeyP:'pause',KeyM:'mute'};
@@ -35,6 +50,10 @@ const tint={coin:0xffcd54,double:0xff916e,rapid:0xffdf62,health:0xfa7791,shield:
 const powers={double:'DOUBLE DAMAGE',rapid:'RAPID FIRE',health:'+32 HEALTH',shield:'SHIELD UP'};
 
 export function createCityScene(app:Application,stage:Stage){
+ const fixedStep = new FixedStepAccumulator();
+ let simulationTick=0, replayRecorder:ReplayRecorder|undefined;
+ let bossChallengeMode=false, activeBossChallenge:WalletBoundBossChallenge|undefined;
+ let bossChallengeFrames:BossEncounterInputFrame[]=[], bossChallengeFramesOverflowed=false, bossChallengeVerificationBusy=false, bossChallengeJumpPressed=false;
  const root=stage.root, sky=skyline(), world=new Container(), actors=new Container(), projectiles=new Container(), effects=new Container(), gates=new Graphics();
  const city=scenery();let props=city, chapterIndex=0, chapter=chapters[0], routes=chapter.routes;
  root.addChild(sky,world);world.addChild(props.root,gates,actors,projectiles,effects);
@@ -64,7 +83,7 @@ export function createCityScene(app:Application,stage:Stage){
  let landed:Surface|undefined, airJump=true, coyote=0, fallThrough:Surface|undefined;
  const roofRewards=new Container();world.addChildAt(roofRewards,world.getChildIndex(actors));
  let stashes:{g:Graphics,x:number,y:number}[]=[];
- const canClimb=()=>chapterIndex===0&&x<routes[miniZone()].left;
+ const canClimb=()=>!bossChallengeMode&&chapterIndex===0&&x<routes[miniZone()].left;
  const validSurface=(surface:Surface)=>canClimb()&&x>=surface.left-6&&x<=surface.right+6;
  function clearPerch(){landed=undefined;airJump=true;coyote=0;fallThrough=undefined;}
  function prepareStashes(){
@@ -223,6 +242,67 @@ export function createCityScene(app:Application,stage:Stage){
  const isPizza=()=>store.get().hero==='pizza';
  const isFries=()=>store.get().hero==='fries';
  const startingHealth=()=>heroes[store.get().hero].hp+rule().health;
+ function finishReplay(outcome:ReplayOutcomeHint){
+  if(!replayRecorder)return;
+  lastCompletedReplay=replayRecorder.finish(simulationTick,outcome);replayRecorder=undefined;
+ }
+ function beginReplay(){
+  if(replayRecorder)finishReplay('abandoned');
+  lastCompletedReplay=undefined;simulationTick=0;
+  const s=store.get();if(s.gameMode!=='campaign')return;
+  const config:ReplayRunConfig={
+   mode:'campaign',chapterIndex,hero:s.hero,difficulty:s.difficulty,weapon:s.weapon,
+   arsenal:{power:s.arsenal.power,speed:s.arsenal.speed,range:s.arsenal.range},
+   startingHealth:startingHealth(),initialAuto:s.auto,
+  };
+  let runId:string;
+  try{runId=globalThis.crypto.randomUUID();}
+  catch{runId='run-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,14);}
+  replayRecorder=new ReplayRecorder(runId,config);
+ }
+ function replayTick(){return simulationTick+1;}
+ function bossChallengeStatus(status:string,message:string,extra:Record<string,unknown>={}) {
+  window.dispatchEvent(new CustomEvent('food-legends:boss-challenge-status',{detail:{status,message,...extra}}));
+ }
+ async function verifyBossChallengeRun(){
+  const challenge=activeBossChallenge;
+  if(!challenge||bossChallengeVerificationBusy)return;
+  bossChallengeVerificationBusy=true;
+  bossChallengeStatus('verifying','Boss defeated. Verifying the recorded challenge with the server…');
+  if(bossChallengeFramesOverflowed||bossChallengeFrames.length===0){
+   bossChallengeVerificationBusy=false;
+   bossChallengeStatus('rejected','This run exceeded the supported replay length. Start a fresh challenge.');
+   return;
+  }
+  const replay:BossEncounterReplay={
+   version:BOSS_ENCOUNTER_REPLAY_VERSION,
+   challenge:GIANT_BARBELL_CHALLENGE,
+   frames:bossChallengeFrames.map(frame=>({...frame})),
+  };
+  try{
+   const response=await fetch('/api/boss-challenge-verify',{
+    method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',
+    body:JSON.stringify({challengeToken:challenge.challengeToken,walletSignature:challenge.walletSignature,replay}),
+   });
+   const result=await response.json() as Record<string,unknown>;
+   if(!response.ok)throw new Error(typeof result.error==='string'?result.error:'Challenge verification failed.');
+   if(result.verified===true){
+    activeBossChallenge=undefined;bossChallengeMode=false;
+    bossChallengeStatus('verified','Verified Giant Barbell victory. The server accepted this wallet-bound run.',{result});
+   }else{
+    bossChallengeStatus('rejected','The server did not verify this run. You can retry with the same signed challenge.',{result});
+   }
+  }catch(error){
+   const message=error instanceof Error?error.message:'Could not contact the challenge verifier.';
+   const unavailable=message.includes('invalid_or_expired_challenge')||message.includes('challenge_already_used');
+   bossChallengeStatus(unavailable?'expired':'error',message);
+  }finally{bossChallengeVerificationBusy=false;}
+ }
+ function recordControl(action:Action,down:boolean,source:string){
+  if(action==='left'||action==='right'||action==='jump'||action==='fire'){
+   replayRecorder?.recordControl(replayTick(),action as ReplayControlAction,down,source);
+  }
+ }
  function setSurvivalSubmission(id:number,status:AppState['survival']['submissionStatus'],message:string){
   if(survivalSession?.id===id){const survival=store.get().survival;store.patch({survival:{...survival,submissionStatus:status,submissionMessage:message}});}
  }
@@ -253,18 +333,29 @@ export function createCityScene(app:Application,stage:Stage){
   clearMeteor();danger.clear();trails.clear();
  }
  function reset(playing:boolean,index=chapterIndex){
+  fixedStep.reset();
   const isSurvival=store.get().gameMode==='survival';
-  switchChapter(index);emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
-  x=isSurvival?routes[finalZone()].left+180:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
+  const isBossChallenge=bossChallengeMode&&Boolean(activeBossChallenge);
+  switchChapter(index);
+  if(isBossChallenge)routes=[{left:140,right:1012,wave:['boss']}];
+  emptyArena();checkpoint=undefined;clearPerch();prepareObjective();prepareStashes();
+  x=isSurvival?routes[finalZone()].left+180:isBossChallenge?250:238;y=FLOOR;vy=0;vx=0;facing=1;camera=0;zone=isSurvival||isBossChallenge?finalZone():0;spawned=0;spawnTimer=0;cleared=false;clock=0;fireCd=0;recoil=0;invul=0;dtDouble=0;dtRapid=0;dtShield=0;shake=0;grounded=true;jumpBuffer=0;cueTimer=0;shotLogged=false;fireBuffer=0;frenzy=0;radioTimer=0;
   clearMeteor();plateMarks=[];bossPhase=0;kills=0;victoryTimer=0;bossEncounterActive=false;bossEncounterTookDamage=false;
   survivalWave=0;survivalScore=0;survivalKills=0;survivalDurationShown=-1;survivalSession=undefined;
   world.position.set(0);sky.x=0;held.clear();aim=undefined;
   store.patch({score:0,hp:startingHealth(),coins:0,charge:0,chapter:chapterIndex,zone,mode:playing?'play':'ready',stopped:false,boss:-1,bossPhase:0,bossWarning:'',bossGuard:false,kills:0,runSeconds:0,powers:'',cue:'',radio:'',objective:'defend',checkpoint:false,elevated:false,survival:{wave:0,score:0,enemiesDefeated:0,duration:0,submissionStatus:'idle',submissionMessage:''}});
-  if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
+  if(isBossChallenge){
+   addEnemy('boss',892,0);spawned=1;bossPhase=1;bossEncounterActive=true;bossEncounterTookDamage=false;
+   setGate();store.patch({boss:1,bossPhase:1,objective:'defend'});
+   bossChallengeFrames=[];bossChallengeFramesOverflowed=false;bossChallengeVerificationBusy=false;bossChallengeJumpPressed=false;
+   if(playing){event('combat_boss_encountered',{chapter:1,boss:'Giant Barbell',challenge:true});notice('GIANT BARBELL CHALLENGE');}
+  }else if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
   else{addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}}
+  if(playing){if(isBossChallenge){lastCompletedReplay=undefined;simulationTick=0;}else beginReplay();}else finishReplay('abandoned');
  }
  function retryCheckpoint(){
   if(!checkpoint||store.get().mode!=='lost')return;
+  fixedStep.reset();
   const cp=checkpoint;
   emptyArena();clearInput();cache.visible=false;clearPerch();
   zone=finalZone();x=cp.x;y=FLOOR;vx=0;vy=0;facing=1;grounded=true;
@@ -289,10 +380,16 @@ export function createCityScene(app:Application,stage:Stage){
  function ring(nx:number,ny:number,c:number,r:number,life:number){spawnFeedbackRing(effects,puffs,nx,ny,c,r,life);}
  function say(text:string,nx:number,ny:number,c=0xffe1a2){spawnFeedbackText(effects,puffs,text,nx,ny,c);}
  function finish(win:boolean){
+  finishReplay(win?'chapter_complete':'player_lost');
   held.clear();aim=undefined;clearMeteor();danger.clear();music.stop();
   if(store.get().gameMode==='survival'){
    const duration=Math.floor(clock);store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:survivalKills,runSeconds:duration,survival:{...store.get().survival,score:survivalScore,enemiesDefeated:survivalKills,duration}});
    event('survival_run_ended',{score:survivalScore,wave:survivalWave,enemiesDefeated:survivalKills,duration});submitEndedSurvivalRun();
+   sound(190,48,.44,'triangle',.09);return;
+  }
+  if(bossChallengeMode&&activeBossChallenge){
+   store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:0,runSeconds:Math.floor(clock)});
+   bossChallengeStatus('lost','You were defeated. Retry the same signed Giant Barbell challenge from the wallet control.');
    sound(190,48,.44,'triangle',.09);return;
   }
   if(win){
@@ -307,20 +404,31 @@ export function createCityScene(app:Application,stage:Stage){
   const {score,coins}=store.get(),runSeconds=Math.floor(clock);event(win?'level_completed':'game_over',{score,coins,kills,runSeconds,difficulty:store.get().difficulty,chapter:chapterIndex+1,zone:zone+1});store.patch({mode:win?'won':'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills,runSeconds});
   if(win)sound(420,1120,.46,'sine',.09);else sound(190,48,.44,'triangle',.09);
  }
- function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49){
+ function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49,preResolvedHit?:ReturnType<typeof resolveEnemyHit>){
   if(store.get().gameMode==='survival'&&store.get().mode!=='play')return;
   if(e.type==='boss'&&x<routes[zone].left+2)return;
-  const incomingDamage=damage;
-  damage=bossDamage(damage,{isBoss:e.type==='boss',isMiniBoss:isMini(),difficulty:store.get().difficulty,recovery:e.recovery});
-  const guardedHit=damage<incomingDamage;
+  const hit=preResolvedHit??(e.type==='boss'
+   ?resolveBossHit({
+     source:{type:'direct'},target:{x:e.x,y:e.y,width:stats.boss.w,height:stats.boss.h},
+     health:e.hp,damage,isMiniBoss:isMini(),difficulty:store.get().difficulty,
+     recovery:e.recovery,phase:bossPhase,phaseTransitionThreshold:maxEnemy(e.type)*.5,
+    }).hit
+   :resolveEnemyHit({
+     health:e.hp,damage,isBoss:false,isMiniBoss:false,
+     difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
+     phaseTransitionThreshold:maxEnemy(e.type)*.5,
+    }));
+  if(!hit)return;
+  damage=hit.appliedDamage;
+  const guardedHit=hit.guarded;
   const hitStyle=enemyHitStyle(e.type==='boss',guardedHit);
-  e.hp-=damage;e.flash=hitStyle.flashDuration;e.body.tint=hitStyle.tint;paintEnemy(e);
+  e.hp=hit.health;e.flash=hitStyle.flashDuration;e.body.tint=hitStyle.tint;paintEnemy(e);
   puff(impactX,impactY,hitStyle.particleColor,hitStyle.particleCount,hitStyle.particleForce);
   if(e.type==='boss')ring(impactX,impactY,hitStyle.ringColor,hitStyle.ringRadius,hitStyle.ringLife);
   sound(205,90,.075,'triangle',.034);
   if(e.type==='boss'){
-   if(!isMini()&&bossPhase===1&&e.hp<=maxEnemy(e.type)*.5&&e.hp>0){
-    bossPhase=2;e.warn=0;e.dash=0;e.wait=1.12;e.recovery=.9;e.pattern=attacks().length-1;
+   if(hit.phaseChanged){
+    bossPhase=hit.phase;e.warn=0;e.dash=0;e.wait=1.12;e.recovery=.9;e.pattern=attacks().length-1;
     store.patch({bossPhase,bossWarning:''});
     event('combat_boss_phase_changed',{phase:2});notice('PHASE 2  ·  '+chapter.phase,2.1);relay(radioBoss[chapterIndex][2]);
     ring(e.x,e.y-68,0xffad84,103,.68);sound(75,185,.44,'triangle',.09);
@@ -343,6 +451,14 @@ export function createCityScene(app:Application,stage:Stage){
     pickup('health',e.x+20,FLOOR-25,35);pickup('shield',e.x-24,FLOOR-25,-40);
     event('combat_miniboss_defeated',{chapter:chapterIndex+1,boss:chapter.mini.name});notice('MINIBOSS DOWN · BOSS GATE OPEN',3.7);
    }else{
+    finishReplay('boss_defeated');
+    if(bossChallengeMode&&activeBossChallenge){
+     bossEncounterActive=false;victoryTimer=0;
+     store.patch({boss:0,bossWarning:'',bossGuard:false,mode:'won'});
+     notice('BOSS DOWN · VERIFYING RUN',2);
+     void verifyBossChallengeRun();
+     return;
+    }
     const s=store.get(),achievementProgress=recordMainBossVictory(s.achievementProgress,bossEncounterActive&&!bossEncounterTookDamage);
     if(achievementProgress!==s.achievementProgress){store.patch({achievementProgress});progressChanged(true);}
     bossEncounterActive=false;victoryTimer=1.55;store.patch({bossWarning:'',bossGuard:false});notice(chapter.boss.toUpperCase()+' DOWN!',1.55);
@@ -372,29 +488,30 @@ export function createCityScene(app:Application,stage:Stage){
   if(bossEncounterActive&&hp<previousHp)bossEncounterTookDamage=true;
   store.patch({hp});event('combat_burger_hit',{hp,damage});invul=1.05;shake=11;puff(x,y-41,0xff8f74,14);say('−'+damage,x,y-64,0xff9875);sound(120,44,.2,'sawtooth',.048);if(!hp)finish(false);
  }
- function bullet(nx:number,ny:number,dx:number,dy:number,damage:number,enemy=false,r=10,weapon:Weapon='standard'){
+ function bullet(nx:number,ny:number,dx:number,dy:number,damage:number,enemy=false,r=10,weapon:Weapon='standard',lifetime?:number){
   const g=enemy?new Graphics():isPizza()?pizzaSlice():isFries()?fry():miniBurger();
   if(enemy){oval(g,0,0,r,r*.84,0xff8d78,2.5);oval(g,0,0,r*.57,r*.46,0xffd487);line(g,[-r*.55,1,r*.64,-2],0xfff4bd,2);}
   if(!enemy&&weapon==='spread')g.scale.set(.74);
   if(!enemy&&weapon==='launcher'){g.scale.set(1.28,.87);g.rotation=Math.atan2(dy,dx);}
-  const life=enemy?2.8:1.4*reachBonus(store.get().arsenal)*weapons[weapon].reach;
+  const life=lifetime??(enemy?2.8:1.4*reachBonus(store.get().arsenal)*weapons[weapon].reach);
   projectiles.addChild(g);g.position.set(nx,ny);shots.push({g,x:nx,y:ny,dx,dy,damage,ttl:life,life,weapon,r,enemy,hits:!enemy&&isPizza()?new Set<Enemy>():undefined});
  }
- function blast(){
+ function blast():boolean{
   const {charge,hero}=store.get();event('combat_special_pressed',{charge,hero});
-  if(meteor||frenzy>0)return;
+  if(meteor||frenzy>0)return false;
   if(isFries()){
-   if(charge<3){notice('COLLECT 3 COINS TO CHARGE FRENZY',1.55);return;}
-   store.patch({charge:0});frenzy=5;fireCd=0;notice('FRY FRENZY!',1.35);ring(x,y-42,0xffdc72,65,.42);sound(300,940,.29,'triangle',.085);event('combat_frenzy_fired');return;
+   if(charge<3){notice('COLLECT 3 COINS TO CHARGE FRENZY',1.55);return false;}
+   store.patch({charge:0});frenzy=5;fireCd=0;notice('FRY FRENZY!',1.35);ring(x,y-42,0xffdc72,65,.42);sound(300,940,.29,'triangle',.085);event('combat_frenzy_fired');return true;
   }
   const storm=isPizza();
-  if(charge<3){notice(storm?'COLLECT 3 COINS TO CHARGE STORM':'COLLECT 3 COINS TO CHARGE METEOR',1.55);return;}
+  if(charge<3){notice(storm?'COLLECT 3 COINS TO CHARGE STORM':'COLLECT 3 COINS TO CHARGE METEOR',1.55);return false;}
   const route=routes[zone], target=foes.filter(e=>Math.abs(e.x-x)<400).sort((a,b)=>Math.abs(a.x-x)-Math.abs(b.x-x))[0];
   const bx=clamp(target?.x??x+facing*150,route.left+55,route.right-30), g=storm?pizzaSlice():miniBurger();
   g.scale.set(storm?4:6);g.position.set(bx-140,80);effects.addChild(g);
   const sides=storm?[-1,1].map(dir=>{const piece=pizzaSlice();piece.scale.set(3);piece.position.set(bx+dir*125,82);effects.addChild(piece);return piece;}):undefined;
   meteor={g,x:bx,t:0,powered:dtDouble>0,storm:sides};store.patch({charge:0});event(storm?'combat_storm_fired':'combat_meteor_fired');
   sound(storm?510:255,75,.42,'triangle',.065);notice(storm?'PIZZA STORM INCOMING!':'BURGER METEOR INCOMING!',.6);
+  return true;
  }
  function stepMeteor(dt:number){
   if(!meteor)return;
@@ -406,11 +523,11 @@ export function createCityScene(app:Application,stage:Stage){
   for(const b of shots)if(b.enemy&&Math.abs(b.x-m.x)<310)b.ttl=0;
  }
  function act(a:Action,down:boolean,source:string){
-  if(!down){held.delete(source);return;}
+  if(!down){const previous=held.get(source);if(previous)recordControl(previous,false,source);held.delete(source);return;}
   const s=store.get(); if(s.paused||s.shopOpen)return;unlock();
   if(a==='mute'){store.patch({muted:!s.muted});event('audio_toggled',{muted:!s.muted});return;}
-  if(a==='pause'){if(s.mode==='play'){held.clear();aim=undefined;store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
-  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
+  if(a==='pause'){if(s.mode==='play'){clearInput();store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
+  if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(bossChallengeMode){bossChallengeMode=false;activeBossChallenge=undefined;bossChallengeFrames=[];}if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
   if(a==='survival'&&s.mode==='ready'){store.patch({gameMode:'survival'});reset(true);return;}
   if(a==='chapter'){
    const index=Number(source);
@@ -424,24 +541,25 @@ export function createCityScene(app:Application,stage:Stage){
   if(a==='start'){if(s.mode!=='play'){if(s.gameMode==='survival')event('survival_run_retried');else event(s.mode==='ready'?'menu_start':'menu_retry');reset(true);}return;}
   if(s.mode==='lost'||s.mode==='won')return;
   if(s.mode==='ready'){if(a==='drop')return;reset(true);}
-  if(a==='auto'){const auto=!store.get().auto;store.patch({auto});event('combat_autofire_toggled',{enabled:auto});return;}
-  if(a==='blast'){blast();return;}
+  if(a==='auto'){const auto=!store.get().auto;store.patch({auto});replayRecorder?.recordAuto(replayTick(),auto);event('combat_autofire_toggled',{enabled:auto});return;}
+  if(a==='blast'){if(!bossChallengeMode&&blast())replayRecorder?.recordAction(replayTick(),'blast');return;}
   if(a==='drop'){
-   if(landed){fallThrough=landed;landed=undefined;grounded=false;coyote=0;vy=70;y+=3;store.patch({elevated:false});event('control_platform_dropped');}
+   if(landed){fallThrough=landed;landed=undefined;grounded=false;coyote=0;vy=70;y+=3;store.patch({elevated:false});replayRecorder?.recordAction(replayTick(),'drop');event('control_platform_dropped');}
    return;
   }
-  held.set(source,a);
-  if(a==='jump'){jumpBuffer=.16;event('control_jump_pressed');}
+  held.set(source,a);recordControl(a,true,source);
+  if(a==='jump'){jumpBuffer=bossChallengeMode?.12:.16;if(bossChallengeMode)bossChallengeJumpPressed=true;event('control_jump_pressed');}
   else if(a==='fire'){fireBuffer=.24;event('control_fire_pressed',{source:source.startsWith('mouse')?'mouse':source.startsWith('touch')?'touch':'keyboard'});}
   else event('control_move_pressed',{direction:a});
  }
  receiver=act;
- const clearInput=()=>{held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;};
+ const clearInput=()=>{if(held.size||aim||jumpBuffer>0||fireBuffer>0)replayRecorder?.recordClear(replayTick());held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;bossChallengeJumpPressed=false;};
  const keydown=(e:KeyboardEvent)=>{if(store.get().shopOpen)return;const a=binds[e.code];if(!a||e.altKey||e.ctrlKey||e.metaKey||(e.target instanceof HTMLButtonElement && (e.code==='Space'||e.code==='Enter')))return;e.preventDefault();if(!e.repeat)act(a,true,e.code);};
  const keyup=(e:KeyboardEvent)=>{const a=binds[e.code];if(a)act(a,false,e.code);};
  const point=(e:FederatedPointerEvent)=>{const p=root.toLocal(e.global);return {x:p.x+camera,y:p.y};};
- root.on('pointerdown',(e:FederatedPointerEvent)=>{if(e.pointerType==='mouse'&&e.button===0){act('fire',true,'mouse');if(held.has('mouse'))aim=point(e);}});
- root.on('globalpointermove',(e:FederatedPointerEvent)=>{if(held.has('mouse'))aim=point(e);});
+ const updateMouseAim=(e:FederatedPointerEvent)=>{if(bossChallengeMode||!held.has('mouse'))return;aim=point(e);replayRecorder?.recordAim(replayTick(),aim.x,aim.y);};
+ root.on('pointerdown',(e:FederatedPointerEvent)=>{if(e.pointerType==='mouse'&&e.button===0){act('fire',true,'mouse');updateMouseAim(e);}});
+ root.on('globalpointermove',updateMouseAim);
  const releaseMouse=()=>{act('fire',false,'mouse');if(fireBuffer<=0)aim=undefined;};
  root.on('pointerupoutside',releaseMouse).on('pointerup',releaseMouse).on('pointercancel',releaseMouse);
  window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',clearInput);window.addEventListener('pointerup',releaseMouse);
@@ -451,17 +569,50 @@ export function createCityScene(app:Application,stage:Stage){
   if(s.paused||s.stopped||s.muted||!s.music||s.mode!=='play')music.stop();
   if(s.paused||s.stopped||s.muted||!s.bossWarning)stopBossWarning();
  });
+ const startBossChallenge=(event:Event)=>{
+  const detail=(event as CustomEvent<Record<string,unknown>>).detail;
+  if(!detail||typeof detail.challengeId!=='string'||typeof detail.challengeToken!=='string'
+   ||detail.challengeToken.length>4096||typeof detail.walletAddress!=='string'
+   ||typeof detail.walletSignature!=='string'||!/^0x[0-9a-fA-F]{130}$/.test(detail.walletSignature))return;
+  if(replayRecorder)finishReplay('abandoned');
+  activeBossChallenge={
+   challengeId:detail.challengeId,challengeToken:detail.challengeToken,
+   walletAddress:detail.walletAddress.toLowerCase(),walletSignature:detail.walletSignature,
+  };
+  bossChallengeMode=true;
+  store.patch({gameMode:'campaign',hero:'burger',difficulty:'arcade',weapon:'standard',arsenal:emptyArsenal,auto:false,paused:false,stopped:false});
+  bossChallengeStatus('starting','Starting the fixed Burger / Standard / Arcade Giant Barbell challenge.');
+  reset(true,0);
+ };
+ window.addEventListener('food-legends:boss-challenge-start',startBossChallenge);
  reset(false);
  function tick(t:Ticker){
-  const dt=Math.min(t.deltaMS/1000,.033),s=store.get();if(s.paused||s.stopped)return;
+  const s=store.get();
+  if(s.paused||s.stopped){fixedStep.reset();return;}
+  fixedStep.advance(t.deltaMS/1000,step);
+ }
+ function step(dt:number){
+  const s=store.get();if(s.paused||s.stopped)return;
+  simulationTick++;
   music.tick(audio,s.mode==='play'&&!s.muted&&s.music?(s.boss>0?6:chapterIndex):-1);
   clock+=dt;
   if(s.mode==='play'){
    const move=Number([...held.values()].includes('right'))-Number([...held.values()].includes('left'));
+   if(bossChallengeMode&&activeBossChallenge){
+    if(bossChallengeFrames.length<BOSS_ENCOUNTER_MAX_TICKS){
+     bossChallengeFrames.push({move:move as -1|0|1,jump:bossChallengeJumpPressed||[...held.values()].includes('jump'),fire:s.auto||[...held.values()].includes('fire')||fireBuffer>dt});
+     bossChallengeJumpPressed=false;
+    }else bossChallengeFramesOverflowed=true;
+   }
    const route=routes[zone];const current=route;const last=zone===finalZone();
    if(move)facing=move;
-   vx+=(move*((grounded?325:303)+(isPizza()?-18:isFries()?35:0))-vx)*Math.min(1,dt*(move?18:24));
-   x=clamp(x+vx*dt,routes[0].left,route.right+(cleared?30:0));
+   const heroSpeedOffset=isPizza()?-18:isFries()?35:0;
+   const horizontal=advancePlayerHorizontal({
+    x,velocity:vx,direction:move,grounded,deltaSeconds:dt,
+    groundSpeed:325+heroSpeedOffset,airSpeed:303+heroSpeedOffset,
+    minX:routes[0].left,maxX:route.right+(cleared?30:0),
+   });
+   x=horizontal.x;vx=horizontal.velocity;
    if(s.gameMode==='survival'){
     if(s.zone!==zone)store.patch({zone});
     const duration=Math.floor(clock);if(duration!==survivalDurationShown){survivalDurationShown=duration;store.patch({runSeconds:duration,survival:{...store.get().survival,duration}});}
@@ -499,19 +650,19 @@ export function createCityScene(app:Application,stage:Stage){
     if(spawnTimer<=0&&spawned<current.wave.length){const k=current.wave[spawned];const px=clamp(Math.max(x+(k==='boss'?520:350),current.right-145)+(spawned%2)*75,current.left+210,current.right-42);addEnemy(k,px,spawned,k==='boss'?1:0);spawned++;spawnTimer=zone===0?1.5:zone===1?1.32:1.08;}
    }
    if(landed&&!validSurface(landed)){landed=undefined;grounded=false;coyote=.09;store.patch({elevated:false});}
-   if(jumpBuffer>0&&(grounded||coyote>0||airJump)){
-    const second=!grounded&&coyote<=0;
-    if(second)airJump=false;
+   const jump=resolvePlayerJump({jumpBuffer,grounded,coyote,airJump},dt,canClimb());
+   jumpBuffer=jump.jumpBuffer;coyote=jump.coyote;
+   if(jump.jumped){
+    const second=jump.second;
     if(landed){landed=undefined;store.patch({elevated:false});}
-    grounded=false;coyote=0;vy=second?-585:canClimb()?-655:-510;jumpBuffer=0;
+    grounded=jump.grounded;airJump=jump.airJump;vy=jump.velocity;
     puff(x,y-2,second?0xffdb74:0xfbc9a2,second?9:6,second?126:78);
     if(second)ring(x,y-10,0xffdf8c,29,.22);
     sound(second?340:180,second?690:385,.12,'triangle',.05);
     event(second?'control_double_jumped':'combat_burger_jumped');
    }
-   jumpBuffer-=dt;coyote=Math.max(0,coyote-dt);
    if(!grounded){
-    const beforeY=y;vy+=1360*dt;y+=vy*dt;
+    const vertical=advancePlayerGravity(y,vy,dt);const beforeY=vertical.previousY;y=vertical.y;vy=vertical.velocity;
     if(fallThrough&&y>fallThrough.y+14)fallThrough=undefined;
     if(vy>=0){
      let surface:Surface|undefined;
@@ -539,31 +690,24 @@ export function createCityScene(app:Application,stage:Stage){
    fireBuffer=Math.max(0,fireBuffer-dt);
    if(!held.has('mouse')&&!fireBuffer)aim=undefined;
    if((s.auto||manual||frenzy>0)&&fireCd<=0){
-    const weapon:Weapon=frenzy>0?'standard':s.weapon, w=weapons[weapon];
-    let dy=0;
-    if(manual&&aim){facing=aim.x>=x?1:-1;dy=clamp((aim.y-(y-39))/Math.max(26,Math.abs(aim.x-x)), -2.5,2.5);}
-    else if(!manual||y<FLOOR-72){
-     let target:Enemy|undefined;
-     for(const e of foes){
-      const distance=Math.abs(e.x-x);
-      if(distance>=w.aim*reachBonus(s.arsenal)||(manual&&(e.x-x)*facing< -24))continue;
-      if(!target||distance<Math.abs(target.x-x))target=e;
+    const firing=resolvePlayerFiring({
+     x,y,facing:bossChallengeMode?(foes.find(e=>e.type==='boss')?.x??x)>=x?1:-1:facing,floor:FLOOR,hero:s.hero,weapon:s.weapon,arsenal:s.arsenal,
+     manual:bossChallengeMode?false:manual,aim:bossChallengeMode?null:manual&&aim?aim:null,frenzy:frenzy>0,rapid:dtRapid>0,doubleDamage:dtDouble>0,
+     targets:foes.map(e=>({x:e.x,y:e.y,height:stats[e.type].h,isBoss:e.type==='boss'})),
+    });
+    facing=firing.facing;
+    if(firing.directTargetIndex!==null){
+     const close=foes[firing.directTargetIndex];
+     if(close)hurtEnemy(close,firing.damage,firing.muzzleX,firing.muzzleY);
+    }else{
+     for(const shot of firing.projectiles){
+      bullet(shot.x,shot.y,shot.dx,shot.dy,shot.damage,false,shot.radius,shot.weapon,shot.lifetime);
      }
-     if(target){facing=target.x>=x?1:-1;dy=clamp((target.y-(target.type==='boss'?75:31)-y+39)/Math.max(26,Math.abs(target.x-x)),y<FLOOR-72?-2.8:-.7,y<FLOOR-72?2.8:.7);}
     }
-    const nx=x+facing*58,ny=y-40,damage=playerShotDamage(isPizza()?13:isFries()?5:10,s.arsenal,weapon,dtDouble>0);
-    const close=foes.find(e=>Math.abs(e.x-x)<52 && ny>e.y-stats[e.type].h && ny<e.y && (e.x-x)*facing>-12);
-    if(close&&!isPizza()&&weapon!=='spread')hurtEnemy(close,damage,nx,ny);
-    else for(const offset of w.spread){
-     const slope=dy+offset,speed=w.velocity/Math.hypot(1,slope);
-     const muzzle=(Math.abs(dy)>.65||isPizza()||weapon==='spread')?x+facing*19:nx;
-     bullet(muzzle,ny,facing*speed,slope*speed,damage,false,weapon==='spread'?6:10,weapon);
-    }
-    if(frenzy>0){for(const spread of [-145,145])bullet(nx,ny,facing*795,dy*750+spread,damage);}
-    flashMuzzle(nx,ny,facing,dy,dtDouble>0);recoil=.1;fireBuffer=0;
-    fireCd=(frenzy>0?.075:dtRapid>0?(isFries()?.065:.085):isPizza()?.34:isFries()?.125:.21)*fireDelay(s.arsenal)*w.delay;
-    if(weapon==='spread')sound(420,155,.12,'triangle',.12);else if(weapon==='launcher')sound(660,210,.14,'triangle',.11);else if(isPizza())sound(570,295,.09,'triangle',.082);else if(isFries())sound(650,420,.052,'triangle',.054);else burgerPop(dtDouble>0,dtRapid>0);
-    if(!shotLogged){shotLogged=true;event('combat_first_shot',{automatic:s.auto&&!manual,weapon});}
+    fireCd=firing.cooldown;fireBuffer=0;
+    flashMuzzle(firing.muzzleX,firing.muzzleY,facing,firing.aimSlope,dtDouble>0);recoil=.1;
+    if(firing.weapon==='spread')sound(420,155,.12,'triangle',.12);else if(firing.weapon==='launcher')sound(660,210,.14,'triangle',.11);else if(isPizza())sound(570,295,.09,'triangle',.082);else if(isFries())sound(650,420,.052,'triangle',.054);else burgerPop(dtDouble>0,dtRapid>0);
+    if(!shotLogged){shotLogged=true;event('combat_first_shot',{automatic:s.auto&&!manual,weapon:firing.weapon});}
    }
    stepMeteor(dt);
    for(const e of foes){
@@ -581,22 +725,20 @@ export function createCityScene(app:Application,stage:Stage){
      if(e.warn<=0){
       if(e.type==='boss'){
        const kind=attack(e.pattern);
-       if(kind==='shockwave'){bullet(e.x+e.face*64,FLOOR-13,e.face*435,0,19,true,20);bullet(e.x-e.face*43,FLOOR-13,-e.face*360,0,16,true,15);puff(e.x,FLOOR-6,0xf8ae87,15,180);shake=10;}
-       else if(kind==='plates'){for(let j=0;j<3;j++)bullet(e.x+e.face*63,e.y-48-j*36,e.face*(310+j*28),0,15,true,12);}
-       else if(kind==='charge'){e.dash=isMini()?.73:.88;sound(210,72,.26,'triangle',.064);}
-       else if(kind==='belt'){for(let j=0;j<2;j++)bullet(e.x+e.face*(68-j*72),FLOOR-12,e.face*465,0,15,true,16);}
-       else if(kind==='pincer'){bullet(current.left+14,FLOOR-10,420,0,19,true,19);bullet(current.right-14,FLOOR-10,-420,0,19,true,19);}
-       else if(kind==='spray'){
-        for(let j=-2;j<=2;j++)bullet(e.x+e.face*60,e.y-71,e.face*340,340*e.aimSlope+j*57,14,true,12);
-       }
-       else if(kind==='sludge'){for(const px of plateMarks){bullet(px,FLOOR,0,-355,17,true,21);puff(px,FLOOR,0xd5de7b,7,155);}}
-       else {for(const px of plateMarks)bullet(px,220,0,390,17,true,19);}
+       const resolution=resolveBossAttack({
+        attack:kind,pattern:e.pattern,attacks:attacks(),difficulty:s.difficulty,phase:bossPhase,miniboss:isMini(),
+        bossX:e.x,bossY:e.y,face:e.face,floor:FLOOR,arenaLeft:current.left,arenaRight:current.right,
+        plateMarks,aimSlope:e.aimSlope,
+       });
+       for(const shot of resolution.projectiles)bullet(shot.x,shot.y,shot.dx,shot.dy,shot.damage,true,shot.radius);
+       if(kind==='shockwave'){puff(e.x,FLOOR-6,0xf8ae87,15,180);shake=10;}
+       else if(kind==='charge')sound(210,72,.26,'triangle',.064);
+       else if(kind==='sludge')for(const px of plateMarks)puff(px,FLOOR,0xd5de7b,7,155);
        store.patch({bossWarning:''});plateMarks=[];
        event('combat_boss_attack',{pattern:kind,phase:bossPhase,miniboss:isMini(),chapter:chapterIndex+1});
-       e.pattern=(e.pattern+1)%(isMini()||bossPhase===2?attacks().length:attacks().length-1);
-       const timing=bossTiming(kind,s.difficulty,bossPhase);
-       e.recovery=kind==='charge'?0:timing.recovery;
-       e.wait=timing.recovery+timing.gap;
+       e.pattern=resolution.nextPattern;
+       e.recovery=resolution.recovery;
+       e.wait=resolution.wait;
       }else if(e.shotReady){
        const fx=e.x+e.face*28,fy=e.y-40, speed=(e.type==='treadmill'?405:e.type==='kettle'?350:318)/Math.hypot(1,e.aimSlope);
        bullet(fx,fy,e.face*speed,e.aimSlope*speed,e.type==='treadmill'?12:e.type==='kettle'?13:8,true,e.type==='kettle'?13:9);
@@ -608,21 +750,33 @@ export function createCityScene(app:Application,stage:Stage){
       sound(110,63,.13,'triangle',.037);
      }
     } else if(e.dash>0){
-     e.dash-=dt;
-     if(e.dash<=0){
-      if(arenaBoss){const timing=bossTiming('charge',s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=e.recovery+timing.gap;}
-      else e.recovery=.78;
+     if(arenaBoss){
+      const movement=advanceBossDash({
+       x:e.x,dash:e.dash,face:e.face,deltaSeconds:dt,speed:isMini()?510:640,
+       playerX:x,playerY:y,floor:FLOOR,contactRange:104,contactDamage:isMini()?17:25,
+      });
+      e.x=movement.x;e.dash=movement.dash;
+      if(movement.finished){const timing=resolveBossDashRecovery(s.difficulty,bossPhase);e.recovery=timing.recovery;e.wait=timing.wait;}
+      if(movement.contactDamage>0)hurt(movement.contactDamage);
+     }else{
+      e.dash-=dt;if(e.dash<=0)e.recovery=.78;
+      e.x+=e.face*385*dt;
+      if(Math.abs(x-e.x)<59&&y>FLOOR-54)hurt(17);
      }
-     e.x+=e.face*(arenaBoss?(isMini()?510:640):385)*dt;
-     if(Math.abs(x-e.x)<(arenaBoss?104:59)&&y>FLOOR-(arenaBoss?74:54))hurt(arenaBoss?(isMini()?17:25):17);if(Math.random()<.35)puff(e.x-e.face*63,e.y-5,0xd3a6a3,2,105);
+     if(Math.random()<.35)puff(e.x-e.face*63,e.y-5,0xd3a6a3,2,105);
     } else{
-     e.face=sgn;
      const range=arenaBoss?(isMini()?290:350):e.type==='treadmill'?295:e.type==='kettle'?88:55;
      if(!story&&!arenaBoss&&e.type==='dumbbell'&&dist<225&&dist>85&&foes.some(o=>o!==e&&(o.x-x)*delta<0&&Math.abs(o.x-x)<dist)&&e.wait>0)e.orbit=.22;
      e.orbit=Math.max(0,e.orbit-dt);
      const crowd=arenaBoss?0:foes.reduce((sum,o)=>o===e||Math.abs(o.x-e.x)>=60?sum:sum+(e.x>=o.x?1:-1)*(60-Math.abs(e.x-o.x))*.8,0);
      const survivalSpeed=s.gameMode==='survival'?Math.min(1.65,1+(survivalWave-1)*.025):1;
-     if(dist>range || (dist<150&&(e.type==='treadmill'||arenaBoss)))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*survivalSpeed*dt;
+     if(arenaBoss){
+      const movement=advanceBossPursuit({bossX:e.x,playerX:x,speed:stats[e.type].speed*survivalSpeed,deltaSeconds:dt,preferredRange:range,backoffDistance:150});
+      e.x=movement.x;e.face=movement.face;
+     }else{
+      e.face=sgn;
+      if(dist>range || (dist<150&&e.type==='treadmill'))e.x+=sgn*(dist>range?(e.orbit>0?1.26:1):-.64)*stats[e.type].speed*survivalSpeed*dt;
+     }
      e.x+=crowd*dt;
      const extra=arenaBoss?145:e.type==='kettle'?108:e.type==='treadmill'?100:24;
      const ranged=!arenaBoss&&(e.type==='treadmill'||dist>(e.type==='kettle'?158:72)||Math.abs(y-e.y)>68);
@@ -637,29 +791,40 @@ export function createCityScene(app:Application,stage:Stage){
        e.aimSlope=clamp(dy/Math.max(31,dx*e.face),-2.1,2.1);sound(230,380,.11,'triangle',.035);
       }
       if(e.type==='boss'){
-      const kind=attack(e.pattern);
-      e.warn=e.windup=bossTiming(kind,s.difficulty,bossPhase).warning;
-      if(kind==='spray'){
-       const target=x+lead, muzzle=e.x+e.face*60;
-       e.aimSlope=clamp((y-42-(e.y-71))/Math.max(65,Math.abs(target-muzzle)),-.56,.48);
-      }
-      if(kind==='falling'||kind==='sludge'){
-       const px=clamp(x+vx*.24,current.left+124,current.right-124);plateMarks=[px-102,px,px+102];
-       if(!isMini()&&bossPhase===2&&!story)plateMarks.push(clamp(px+(vx>=0?1:-1)*202,current.left+20,current.right-20));
-      }
-      store.patch({bossWarning:warnings[kind]});playBossWarning(kind);
+      const preparation=prepareBossAttack({
+       attacks:attacks(),pattern:e.pattern,difficulty:s.difficulty,phase:bossPhase,miniboss:isMini(),story,
+       bossX:e.x,bossY:e.y,face:e.face,playerX:x,playerY:y,playerVelocity:vx,
+       arenaLeft:current.left,arenaRight:current.right,
+      });
+      e.warn=e.windup=preparation.warning;
+      e.aimSlope=preparation.aimSlope;
+      plateMarks=preparation.plateMarks;
+      store.patch({bossWarning:warnings[preparation.attack]});playBossWarning(preparation.attack);
      }}
     }
     e.x=clamp(e.x,(arenaBoss?current.left:routes[0].left)+32,current.right-34);
     if(e.type!=='boss' && dist<stats[e.type].w+14&&e.warn<=0&&Math.abs(y-e.y)<44)hurt(9);
    }
    for(let i=shots.length-1;i>=0;i--){
-    const b=shots[i];b.ttl-=dt;b.x+=b.dx*dt;b.y+=b.dy*dt;b.g.position.set(b.x,b.y);if(b.weapon!=='launcher'||isPizza())b.g.rotation+=dt*(b.dx<0?-8:8);
-    if(b.ttl>0){
-     if(b.enemy){if((zone<miniZone()||x>=current.left+2)&&Math.abs(b.x-x)<b.r+24&&b.y+b.r>y-70&&b.y-b.r<y-9){hurt(b.damage);b.ttl=0;}}
-     else for(const e of foes){const m=stats[e.type];if(!b.hits?.has(e)&&Math.abs(b.x-e.x)<m.w+b.r && b.y+b.r>e.y-m.h && b.y-b.r<e.y){hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}}
+    const b=shots[i],motion=advanceProjectile(b,dt);b.ttl=motion.ttl;b.x=motion.x;b.y=motion.y;b.g.position.set(b.x,b.y);if(b.weapon!=='launcher'||isPizza())b.g.rotation+=dt*(b.dx<0?-8:8);
+    if(motion.canCollide){
+     if(b.enemy){if(projectileHitsPlayer({x:b.x,y:b.y,radius:b.r},{x,y},zone<miniZone()||x>=current.left+2)){hurt(b.damage);b.ttl=0;}}
+     else for(const e of foes){
+      const m=stats[e.type];
+      if(e.type==='boss'){
+       const bossHit=resolveBossHit({
+        source:{type:'projectile',projectile:{x:b.x,y:b.y,radius:b.r},alreadyHit:b.hits?.has(e)??false},
+        target:{x:e.x,y:e.y,width:m.w,height:m.h},health:e.hp,damage:b.damage,isMiniBoss:isMini(),
+        difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
+        phaseTransitionThreshold:maxEnemy(e.type)*.5,
+       });
+       if(bossHit.collided&&bossHit.hit){hurtEnemy(e,b.damage,b.x,b.y,bossHit.hit);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;}
+      }else if(projectileHitsEnemy({x:b.x,y:b.y,radius:b.r},{x:e.x,y:e.y,width:m.w,height:m.h},b.hits?.has(e)??false)){
+       hurtEnemy(e,b.damage,b.x,b.y);b.hits?.add(e);if(!b.hits||b.hits.size>=3)b.ttl=0;break;
+      }
+     }
     }
-    if(b.ttl<=0||b.y>FLOOR+25||b.y<75){b.g.destroy();shots.splice(i,1);}
+    if(b.ttl<=0||isProjectileOutOfBounds(b.y,FLOOR)){b.g.destroy();shots.splice(i,1);}
    }
    for(let i=drops.length-1;i>=0;i--){
     const a=drops[i];a.age+=dt;
@@ -738,5 +903,5 @@ export function createCityScene(app:Application,stage:Stage){
   for(const e of foes){e.root.position.set(e.x,e.y);e.shadow.position.set(e.x,(e.perch?.y??FLOOR)+1);e.shadow.alpha=e.hop?.23:.56;e.body.scale.x=e.face===1?-1:1;e.body.y=-Math.abs(Math.sin(clock*(e.type==='boss'?6:13)+e.x*.03))*(e.warn>0?2:4);e.body.rotation=e.warn>0?Math.sin(clock*27)*.037:e.dash>0?e.face*.19:Math.sin(clock*8+e.x*.025)*.038;}
  }
  app.ticker.add(tick);
- return {destroy(){music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
+ return {destroy(){finishReplay('abandoned');music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('food-legends:boss-challenge-start',startBossChallenge);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
 }

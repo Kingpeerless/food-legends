@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { setActiveWalletSession } from '../game/walletSession.ts';
 
 const X_LAYER_CHAIN_ID = '0xc4'; // X Layer mainnet (196)
 const X_LAYER = {
@@ -33,6 +34,20 @@ function errorMessage(error: unknown) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 4001) return 'Wallet request was cancelled.';
     return error instanceof Error ? error.message : 'Wallet request failed. Please try again.';
 }
+function hexUtf8(value: string) {
+    return `0x${Array.from(new TextEncoder().encode(value), byte => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+function walletChallengeMessage(token: string) {
+    return [
+        'FOOD LEGENDS - GIANT BARBELL CHALLENGE',
+        '',
+        'Sign this message to prove ownership of the wallet for this challenge.',
+        'This is an off-chain signature and does not authorize a transaction.',
+        '',
+        'Challenge token:',
+        token,
+    ].join('\n');
+}
 
 export default function WalletConnect() {
     const [providers, setProviders] = useState<ProviderDetail[]>([]);
@@ -40,8 +55,19 @@ export default function WalletConnect() {
     const [address, setAddress] = useState('');
     const [chainId, setChainId] = useState('');
     const [busy, setBusy] = useState(false);
+    const [challengeBusy, setChallengeBusy] = useState(false);
+    const [challengeMessage, setChallengeMessage] = useState('');
+    const [signedChallenge, setSignedChallenge] = useState<Record<string, unknown> | null>(null);
     const [error, setError] = useState('');
     const manualWalletAction = useRef(false);
+    useEffect(() => {
+        setActiveWalletSession(provider && address
+            ? { provider, address: address.toLowerCase(), chainId }
+            : null);
+    }, [provider, address, chainId]);
+
+    useEffect(() => () => setActiveWalletSession(null), []);
+
 
     useEffect(() => {
         const found = new Map<string, ProviderDetail>();
@@ -100,10 +126,14 @@ export default function WalletConnect() {
         const accountsChanged = (...args: unknown[]) => {
             const accounts = args[0];
             setAddress(Array.isArray(accounts) && typeof accounts[0] === 'string' ? accounts[0] : '');
+            setChallengeMessage('');
+            setSignedChallenge(null);
             setError('');
         };
         const chainChanged = (...args: unknown[]) => {
             setChainId(normalizeChainId(args[0]));
+            setChallengeMessage('');
+            setSignedChallenge(null);
         };
         provider.on?.('accountsChanged', accountsChanged);
         provider.on?.('chainChanged', chainChanged);
@@ -112,6 +142,16 @@ export default function WalletConnect() {
             provider.removeListener?.('chainChanged', chainChanged);
         };
     }, [provider]);
+
+    useEffect(() => {
+        const onChallengeStatus = (event: Event) => {
+            const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+            if (typeof detail?.message === 'string') setChallengeMessage(detail.message);
+            if (detail?.status === 'verified' || detail?.status === 'expired') setSignedChallenge(null);
+        };
+        window.addEventListener('food-legends:boss-challenge-status', onChallengeStatus);
+        return () => window.removeEventListener('food-legends:boss-challenge-status', onChallengeStatus);
+    }, []);
 
     const syncProvider = async (wallet: Eip1193Provider) => {
         const [accounts, chain] = await Promise.all([
@@ -124,7 +164,7 @@ export default function WalletConnect() {
 
     const connect = async (wallet: Eip1193Provider) => {
         manualWalletAction.current = true;
-        setBusy(true); setError(''); setProvider(wallet); setAddress(''); setChainId('');
+        setBusy(true); setError(''); setChallengeMessage(''); setSignedChallenge(null); setProvider(wallet); setAddress(''); setChainId('');
         try {
             const accounts = await wallet.request({ method: 'eth_requestAccounts' });
             if (!Array.isArray(accounts) || typeof accounts[0] !== 'string') throw new Error('No account was returned by the wallet.');
@@ -151,9 +191,65 @@ export default function WalletConnect() {
         finally { setBusy(false); }
     };
 
+    const issueWalletBoundChallenge = async () => {
+        if (!provider || !address || chainId !== X_LAYER_CHAIN_ID || busy || challengeBusy) return;
+        setChallengeBusy(true); setError(''); setChallengeMessage('');
+        try {
+            const response = await fetch('/api/boss-challenge', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                cache: 'no-store',
+                body: JSON.stringify({ walletAddress: address }),
+            });
+            const challenge = await response.json() as Record<string, unknown>;
+            if (!response.ok || typeof challenge.token !== 'string' || typeof challenge.challengeId !== 'string') {
+                throw new Error(typeof challenge.error === 'string' ? challenge.error : 'Could not issue a boss challenge.');
+            }
+
+            const signature = await provider.request({
+                method: 'personal_sign',
+                params: [hexUtf8(walletChallengeMessage(challenge.token)), address],
+            });
+            if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(signature)) {
+                throw new Error('Wallet returned an invalid personal_sign signature.');
+            }
+
+            // Reject the result if the selected account or chain changed while
+            // the signing prompt was open.
+            const [accounts, currentChain] = await Promise.all([
+                provider.request({ method: 'eth_accounts' }),
+                provider.request({ method: 'eth_chainId' }),
+            ]);
+            const currentAddress = Array.isArray(accounts) && typeof accounts[0] === 'string' ? accounts[0] : '';
+            if (currentAddress.toLowerCase() !== address.toLowerCase()
+                || normalizeChainId(currentChain) !== X_LAYER_CHAIN_ID) {
+                throw new Error('Wallet account or network changed. Please request a new challenge.');
+            }
+
+            const signed = {
+                challengeId: challenge.challengeId,
+                challengeToken: challenge.token,
+                walletAddress: address.toLowerCase(),
+                walletSignature: signature,
+                expiresAt: challenge.expiresAt,
+                replayVersion: challenge.replayVersion,
+                configuration: challenge.configuration,
+            };
+            setSignedChallenge(signed);
+            window.dispatchEvent(new CustomEvent('food-legends:boss-challenge-ready', { detail: signed }));
+            setChallengeMessage('Challenge signed. Start the dedicated Giant Barbell run below. The signature is off-chain; no transaction was sent.');
+        } catch (reason) { setError(errorMessage(reason)); }
+        finally { setChallengeBusy(false); }
+    };
+
+    const startBossChallenge = () => {
+        if (!signedChallenge || !onXLayer) return;
+        window.dispatchEvent(new CustomEvent('food-legends:boss-challenge-start', { detail: signedChallenge }));
+    };
+
     const disconnect = () => {
         manualWalletAction.current = true;
-        setProvider(undefined); setAddress(''); setChainId(''); setError('');
+        setProvider(undefined); setAddress(''); setChainId(''); setError(''); setChallengeMessage(''); setSignedChallenge(null);
     };
     const onXLayer = chainId === X_LAYER_CHAIN_ID;
     const wrongNetwork = Boolean(address && chainId && !onXLayer);
@@ -174,6 +270,15 @@ export default function WalletConnect() {
             <button className="wallet-btn wallet-address" type="button" onClick={disconnect} title="Disconnect wallet">
                 <i className={onXLayer ? 'wallet-dot' : 'wallet-dot off'} />{shortAddress(address)}{wrongNetwork ? ' · WRONG NETWORK' : unknownNetwork ? ' · NETWORK UNKNOWN' : ' · X LAYER'}
             </button>
+            {onXLayer && !signedChallenge && <button className="wallet-btn" type="button" disabled={busy || challengeBusy}
+                onClick={() => void issueWalletBoundChallenge()}>
+                {challengeBusy ? 'PREPARING CHALLENGE…' : 'SIGN BOSS CHALLENGE'}
+            </button>}
+            {onXLayer && signedChallenge && <button className="wallet-btn" type="button" disabled={busy || challengeBusy}
+                onClick={startBossChallenge}>
+                START GIANT BARBELL CHALLENGE
+            </button>}
+            {challengeMessage && <span className="wallet-status" role="status">{challengeMessage}</span>}
         </>}
         {error && <span className="wallet-error" role="status">{error}</span>}
     </div>;

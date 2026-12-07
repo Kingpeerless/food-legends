@@ -1,0 +1,41 @@
+/* Keep the signed challenge status from expanding and wrapping the top HUD.
+   The full status remains available to assistive technology. */
+.hud .top-strip .right-top .wallet-control {
+    max-width: 22cqw;
+    min-width: 0;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    overflow: visible;
+}
+.hud .top-strip .right-top .wallet-control > .wallet-btn,
+.hud .top-strip .right-top .wallet-control .wallet-connectors > .wallet-btn {
+    max-width: 13cqw;
+    min-width: 0;
+    flex: 0 1 auto;
+}
+.hud .top-strip .right-top .wallet-control > .wallet-address {
+    max-width: 8cqw;
+}
+.hud .top-strip .right-top .wallet-control .wallet-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+@container(max-width:650px) {
+    .hud .top-strip .right-top .wallet-control {
+        max-width: 32cqw;
+    }
+    .hud .top-strip .right-top .wallet-control > .wallet-btn,
+    .hud .top-strip .right-top .wallet-control .wallet-connectors > .wallet-btn {
+        max-width: 17cqw;
+    }
+    .hud .top-strip .right-top .wallet-control > .wallet-address {
+        max-width: 11cqw;
+    }
+}

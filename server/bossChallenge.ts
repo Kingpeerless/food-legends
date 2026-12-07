@@ -191,4 +191,10 @@ export async function verifyGiantBarbellChallengeToken(
     || expiresAt <= now
     || expiresAt !== issuedAt + GIANT_BARBELL_CHALLENGE_TTL_SECONDS) return null;
 
-  return claims as unknown as GiantBarbellChall
+  return claims as unknown as GiantBarbellChallengeClaims;
+}
+
+export function getBossChallengeSecret(): string | null {
+  const secret = process.env.BOSS_CHALLENGE_SECRET;
+  return hasStrongSecret(secret) ? secret : null;
+}

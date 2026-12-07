@@ -18,8 +18,14 @@ import { recordChapterCompletion, recordMainBossVictory } from '../state/achieve
 import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
 import { requestSurvivalScoreToken, submitSurvivalScore } from './survivalLeaderboard.ts';
 import { FixedStepAccumulator } from './simulation/fixedStep.ts';
+import { ReplayRecorder, copyRunReplay, type ReplayOutcomeHint, type ReplayRunConfig, type ReplayControlAction, type RunReplay } from './simulation/replay.ts';
 
 export type Action = 'left'|'right'|'jump'|'fire'|'auto'|'blast'|'start'|'pause'|'mute'|'crew'|'chapter'|'next'|'checkpoint'|'drop'|'survival';
+
+let lastCompletedReplay: RunReplay | undefined;
+export function getLastRunReplay(): RunReplay | undefined {
+ return lastCompletedReplay ? copyRunReplay(lastCompletedReplay) : undefined;
+}
 let receiver: ((action:Action, down:boolean, source:string)=>void)|undefined;
 export const control = (action:Action, down=true, source='hud') => receiver?.(action,down,source);
 const binds: Record<string,Action>={ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right',ArrowUp:'jump',KeyW:'jump',Space:'jump',ArrowDown:'drop',KeyS:'drop',KeyJ:'fire',KeyX:'fire',KeyF:'auto',KeyE:'blast',Enter:'start',Escape:'pause',KeyP:'pause',KeyM:'mute'};
@@ -37,6 +43,7 @@ const powers={double:'DOUBLE DAMAGE',rapid:'RAPID FIRE',health:'+32 HEALTH',shie
 
 export function createCityScene(app:Application,stage:Stage){
  const fixedStep = new FixedStepAccumulator();
+ let simulationTick=0, replayRecorder:ReplayRecorder|undefined;
  const root=stage.root, sky=skyline(), world=new Container(), actors=new Container(), projectiles=new Container(), effects=new Container(), gates=new Graphics();
  const city=scenery();let props=city, chapterIndex=0, chapter=chapters[0], routes=chapter.routes;
  root.addChild(sky,world);world.addChild(props.root,gates,actors,projectiles,effects);
@@ -225,6 +232,30 @@ export function createCityScene(app:Application,stage:Stage){
  const isPizza=()=>store.get().hero==='pizza';
  const isFries=()=>store.get().hero==='fries';
  const startingHealth=()=>heroes[store.get().hero].hp+rule().health;
+ function finishReplay(outcome:ReplayOutcomeHint){
+  if(!replayRecorder)return;
+  lastCompletedReplay=replayRecorder.finish(simulationTick,outcome);replayRecorder=undefined;
+ }
+ function beginReplay(){
+  if(replayRecorder)finishReplay('abandoned');
+  lastCompletedReplay=undefined;simulationTick=0;
+  const s=store.get();if(s.gameMode!=='campaign')return;
+  const config:ReplayRunConfig={
+   mode:'campaign',chapterIndex,hero:s.hero,difficulty:s.difficulty,weapon:s.weapon,
+   arsenal:{power:s.arsenal.power,speed:s.arsenal.speed,range:s.arsenal.range},
+   startingHealth:startingHealth(),initialAuto:s.auto,
+  };
+  let runId:string;
+  try{runId=globalThis.crypto.randomUUID();}
+  catch{runId='run-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,14);}
+  replayRecorder=new ReplayRecorder(runId,config);
+ }
+ function replayTick(){return simulationTick+1;}
+ function recordControl(action:Action,down:boolean,source:string){
+  if(action==='left'||action==='right'||action==='jump'||action==='fire'){
+   replayRecorder?.recordControl(replayTick(),action as ReplayControlAction,down,source);
+  }
+ }
  function setSurvivalSubmission(id:number,status:AppState['survival']['submissionStatus'],message:string){
   if(survivalSession?.id===id){const survival=store.get().survival;store.patch({survival:{...survival,submissionStatus:status,submissionMessage:message}});}
  }
@@ -265,6 +296,7 @@ export function createCityScene(app:Application,stage:Stage){
   store.patch({score:0,hp:startingHealth(),coins:0,charge:0,chapter:chapterIndex,zone,mode:playing?'play':'ready',stopped:false,boss:-1,bossPhase:0,bossWarning:'',bossGuard:false,kills:0,runSeconds:0,powers:'',cue:'',radio:'',objective:'defend',checkpoint:false,elevated:false,survival:{wave:0,score:0,enemiesDefeated:0,duration:0,submissionStatus:'idle',submissionMessage:''}});
   if(isSurvival){setGate();if(playing){beginSurvivalSession();startSurvivalWave(1);event('survival_run_started',{hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice('SURVIVE THE WAVES');}}
   else{addEnemy(routes[0].wave[0],740,0,1.3);addEnemy(routes[0].wave[1],856,1,1.3);spawned=2;spawnTimer=1.7;setGate();if(playing){event('level_started',{level:chapterIndex+1,hero:store.get().hero,weapon:store.get().weapon,difficulty:store.get().difficulty});notice(chapterIndex===0?'TAP JUMP TWICE TO REACH ROOFTOPS':'CLEAR THE BLOCK');relay(objectives[chapterIndex].hint);}}
+  if(playing)beginReplay();else finishReplay('abandoned');
  }
  function retryCheckpoint(){
   if(!checkpoint||store.get().mode!=='lost')return;
@@ -293,6 +325,7 @@ export function createCityScene(app:Application,stage:Stage){
  function ring(nx:number,ny:number,c:number,r:number,life:number){spawnFeedbackRing(effects,puffs,nx,ny,c,r,life);}
  function say(text:string,nx:number,ny:number,c=0xffe1a2){spawnFeedbackText(effects,puffs,text,nx,ny,c);}
  function finish(win:boolean){
+  finishReplay(win?'chapter_complete':'player_lost');
   held.clear();aim=undefined;clearMeteor();danger.clear();music.stop();
   if(store.get().gameMode==='survival'){
    const duration=Math.floor(clock);store.patch({mode:'lost',stopped:false,cue:'',radio:'',bossWarning:'',bossGuard:false,kills:survivalKills,runSeconds:duration,survival:{...store.get().survival,score:survivalScore,enemiesDefeated:survivalKills,duration}});
@@ -349,6 +382,7 @@ export function createCityScene(app:Application,stage:Stage){
    }else{
     const s=store.get(),achievementProgress=recordMainBossVictory(s.achievementProgress,bossEncounterActive&&!bossEncounterTookDamage);
     if(achievementProgress!==s.achievementProgress){store.patch({achievementProgress});progressChanged(true);}
+    finishReplay('boss_defeated');
     bossEncounterActive=false;victoryTimer=1.55;store.patch({bossWarning:'',bossGuard:false});notice(chapter.boss.toUpperCase()+' DOWN!',1.55);
    }
    return;
@@ -384,21 +418,22 @@ export function createCityScene(app:Application,stage:Stage){
   const life=enemy?2.8:1.4*reachBonus(store.get().arsenal)*weapons[weapon].reach;
   projectiles.addChild(g);g.position.set(nx,ny);shots.push({g,x:nx,y:ny,dx,dy,damage,ttl:life,life,weapon,r,enemy,hits:!enemy&&isPizza()?new Set<Enemy>():undefined});
  }
- function blast(){
+ function blast():boolean{
   const {charge,hero}=store.get();event('combat_special_pressed',{charge,hero});
-  if(meteor||frenzy>0)return;
+  if(meteor||frenzy>0)return false;
   if(isFries()){
-   if(charge<3){notice('COLLECT 3 COINS TO CHARGE FRENZY',1.55);return;}
-   store.patch({charge:0});frenzy=5;fireCd=0;notice('FRY FRENZY!',1.35);ring(x,y-42,0xffdc72,65,.42);sound(300,940,.29,'triangle',.085);event('combat_frenzy_fired');return;
+   if(charge<3){notice('COLLECT 3 COINS TO CHARGE FRENZY',1.55);return false;}
+   store.patch({charge:0});frenzy=5;fireCd=0;notice('FRY FRENZY!',1.35);ring(x,y-42,0xffdc72,65,.42);sound(300,940,.29,'triangle',.085);event('combat_frenzy_fired');return true;
   }
   const storm=isPizza();
-  if(charge<3){notice(storm?'COLLECT 3 COINS TO CHARGE STORM':'COLLECT 3 COINS TO CHARGE METEOR',1.55);return;}
+  if(charge<3){notice(storm?'COLLECT 3 COINS TO CHARGE STORM':'COLLECT 3 COINS TO CHARGE METEOR',1.55);return false;}
   const route=routes[zone], target=foes.filter(e=>Math.abs(e.x-x)<400).sort((a,b)=>Math.abs(a.x-x)-Math.abs(b.x-x))[0];
   const bx=clamp(target?.x??x+facing*150,route.left+55,route.right-30), g=storm?pizzaSlice():miniBurger();
   g.scale.set(storm?4:6);g.position.set(bx-140,80);effects.addChild(g);
   const sides=storm?[-1,1].map(dir=>{const piece=pizzaSlice();piece.scale.set(3);piece.position.set(bx+dir*125,82);effects.addChild(piece);return piece;}):undefined;
   meteor={g,x:bx,t:0,powered:dtDouble>0,storm:sides};store.patch({charge:0});event(storm?'combat_storm_fired':'combat_meteor_fired');
   sound(storm?510:255,75,.42,'triangle',.065);notice(storm?'PIZZA STORM INCOMING!':'BURGER METEOR INCOMING!',.6);
+  return true;
  }
  function stepMeteor(dt:number){
   if(!meteor)return;
@@ -410,10 +445,10 @@ export function createCityScene(app:Application,stage:Stage){
   for(const b of shots)if(b.enemy&&Math.abs(b.x-m.x)<310)b.ttl=0;
  }
  function act(a:Action,down:boolean,source:string){
-  if(!down){held.delete(source);return;}
+  if(!down){const previous=held.get(source);if(previous)recordControl(previous,false,source);held.delete(source);return;}
   const s=store.get(); if(s.paused||s.shopOpen)return;unlock();
   if(a==='mute'){store.patch({muted:!s.muted});event('audio_toggled',{muted:!s.muted});return;}
-  if(a==='pause'){if(s.mode==='play'){held.clear();aim=undefined;store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
+  if(a==='pause'){if(s.mode==='play'){clearInput();store.patch({stopped:!s.stopped});event(s.stopped?'menu_resumed':'menu_paused');}return;}
   if(a==='crew'&&(s.mode==='lost'||s.mode==='won')){event('menu_crew_returned');if(s.gameMode==='survival')store.patch({gameMode:'campaign'});reset(false);return;}
   if(a==='survival'&&s.mode==='ready'){store.patch({gameMode:'survival'});reset(true);return;}
   if(a==='chapter'){
@@ -428,24 +463,25 @@ export function createCityScene(app:Application,stage:Stage){
   if(a==='start'){if(s.mode!=='play'){if(s.gameMode==='survival')event('survival_run_retried');else event(s.mode==='ready'?'menu_start':'menu_retry');reset(true);}return;}
   if(s.mode==='lost'||s.mode==='won')return;
   if(s.mode==='ready'){if(a==='drop')return;reset(true);}
-  if(a==='auto'){const auto=!store.get().auto;store.patch({auto});event('combat_autofire_toggled',{enabled:auto});return;}
-  if(a==='blast'){blast();return;}
+  if(a==='auto'){const auto=!store.get().auto;store.patch({auto});replayRecorder?.recordAuto(replayTick(),auto);event('combat_autofire_toggled',{enabled:auto});return;}
+  if(a==='blast'){if(blast())replayRecorder?.recordAction(replayTick(),'blast');return;}
   if(a==='drop'){
-   if(landed){fallThrough=landed;landed=undefined;grounded=false;coyote=0;vy=70;y+=3;store.patch({elevated:false});event('control_platform_dropped');}
+   if(landed){fallThrough=landed;landed=undefined;grounded=false;coyote=0;vy=70;y+=3;store.patch({elevated:false});replayRecorder?.recordAction(replayTick(),'drop');event('control_platform_dropped');}
    return;
   }
-  held.set(source,a);
+  held.set(source,a);recordControl(a,true,source);
   if(a==='jump'){jumpBuffer=.16;event('control_jump_pressed');}
   else if(a==='fire'){fireBuffer=.24;event('control_fire_pressed',{source:source.startsWith('mouse')?'mouse':source.startsWith('touch')?'touch':'keyboard'});}
   else event('control_move_pressed',{direction:a});
  }
  receiver=act;
- const clearInput=()=>{held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;};
+ const clearInput=()=>{if(held.size||aim||jumpBuffer>0||fireBuffer>0)replayRecorder?.recordClear(replayTick());held.clear();aim=undefined;jumpBuffer=0;fireBuffer=0;};
  const keydown=(e:KeyboardEvent)=>{if(store.get().shopOpen)return;const a=binds[e.code];if(!a||e.altKey||e.ctrlKey||e.metaKey||(e.target instanceof HTMLButtonElement && (e.code==='Space'||e.code==='Enter')))return;e.preventDefault();if(!e.repeat)act(a,true,e.code);};
  const keyup=(e:KeyboardEvent)=>{const a=binds[e.code];if(a)act(a,false,e.code);};
  const point=(e:FederatedPointerEvent)=>{const p=root.toLocal(e.global);return {x:p.x+camera,y:p.y};};
- root.on('pointerdown',(e:FederatedPointerEvent)=>{if(e.pointerType==='mouse'&&e.button===0){act('fire',true,'mouse');if(held.has('mouse'))aim=point(e);}});
- root.on('globalpointermove',(e:FederatedPointerEvent)=>{if(held.has('mouse'))aim=point(e);});
+ const updateMouseAim=(e:FederatedPointerEvent)=>{if(!held.has('mouse'))return;aim=point(e);replayRecorder?.recordAim(replayTick(),aim.x,aim.y);};
+ root.on('pointerdown',(e:FederatedPointerEvent)=>{if(e.pointerType==='mouse'&&e.button===0){act('fire',true,'mouse');updateMouseAim(e);}});
+ root.on('globalpointermove',updateMouseAim);
  const releaseMouse=()=>{act('fire',false,'mouse');if(fireBuffer<=0)aim=undefined;};
  root.on('pointerupoutside',releaseMouse).on('pointerup',releaseMouse).on('pointercancel',releaseMouse);
  window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',clearInput);window.addEventListener('pointerup',releaseMouse);
@@ -463,6 +499,7 @@ export function createCityScene(app:Application,stage:Stage){
  }
  function step(dt:number){
   const s=store.get();if(s.paused||s.stopped)return;
+  simulationTick++;
   music.tick(audio,s.mode==='play'&&!s.muted&&s.music?(s.boss>0?6:chapterIndex):-1);
   clock+=dt;
   if(s.mode==='play'){
@@ -747,5 +784,5 @@ export function createCityScene(app:Application,stage:Stage){
   for(const e of foes){e.root.position.set(e.x,e.y);e.shadow.position.set(e.x,(e.perch?.y??FLOOR)+1);e.shadow.alpha=e.hop?.23:.56;e.body.scale.x=e.face===1?-1:1;e.body.y=-Math.abs(Math.sin(clock*(e.type==='boss'?6:13)+e.x*.03))*(e.warn>0?2:4);e.body.rotation=e.warn>0?Math.sin(clock*27)*.037:e.dash>0?e.face*.19:Math.sin(clock*8+e.x*.025)*.038;}
  }
  app.ticker.add(tick);
- return {destroy(){music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
+ return {destroy(){finishReplay('abandoned');music.stop();if(props!==city)city.root.destroy({children:true});app.ticker.remove(tick);unsub();window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',clearInput);window.removeEventListener('pointerup',releaseMouse);root.removeAllListeners();if(receiver===act)receiver=undefined;void audio?.close().catch(()=>{});}};
 }

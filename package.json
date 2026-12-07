@@ -30,6 +30,7 @@
         "protobufjs": true
     },
     "dependencies": {
+        "@neondatabase/serverless": "^1.2.2",
         "@series-inc/rundot-game-sdk": "5.34.0",
         "pixi.js": "8.19.0",
         "react": "19.2.4",

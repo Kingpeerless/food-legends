@@ -3,6 +3,7 @@ import { simulateGiantBarbellEncounter } from '../src/game/simulation/bossEncoun
 import {
   getBossChallengeSecret,
   getWalletChallengeMessage,
+  deriveBossAchievementFields,
   normalizeWalletAddress,
   verifyGiantBarbellChallengeToken,
 } from '../server/bossChallenge.ts';
@@ -75,23 +76,27 @@ export default {
     }
 
     try {
+      const achievements = deriveBossAchievementFields(result, claims.replayVersion);
       const consumed = await finishChallenge(claims.challengeId, true, {
         ticks: result.ticks,
         playerHealth: result.playerHealth,
         phase: result.phase,
         replayVersion: claims.replayVersion,
+        ...achievements,
       });
       if (!consumed) return Response.json({ error: 'challenge_not_available' }, { status: 409, headers });
     } catch {
       return Response.json({ error: 'challenge_service_unavailable' }, { status: 503, headers });
     }
 
+    const achievements = deriveBossAchievementFields(result, claims.replayVersion);
     return Response.json({
       verified: true,
       challengeId: claims.challengeId,
       walletAddress,
-      challenge: claims.challenge,
       replayVersion: claims.replayVersion,
+      ...achievements,
+      flawlessFighterEligible: achievements.bossDefeated && achievements.noDamage,
       result,
     }, { status: 200, headers });
   },

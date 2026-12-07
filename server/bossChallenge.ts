@@ -3,6 +3,8 @@ declare const process: { env: Record<string, string | undefined> };
 import {
   BOSS_ENCOUNTER_REPLAY_VERSION,
   GIANT_BARBELL_CHALLENGE,
+  GIANT_BARBELL_STARTING_HEALTH,
+  type BossEncounterResult,
 } from '../src/game/simulation/bossEncounter.ts';
 
 export const GIANT_BARBELL_CHALLENGE_TTL_SECONDS = 15 * 60;
@@ -14,6 +16,18 @@ export const GIANT_BARBELL_CHALLENGE_CONFIGURATION = Object.freeze({
   upgrades: Object.freeze({ power: 0, speed: 0, range: 0 }),
   arena: 'flat-v1',
 });
+export const GIANT_BARBELL_CONFIGURATION_ID = 'burger-standard-arcade-no-upgrades-flat-v1';
+
+/** Achievement fields are derived only from trusted simulation output and fixed challenge identity. */
+export function deriveBossAchievementFields(result: BossEncounterResult, replayVersion: number) {
+  return {
+    challenge: GIANT_BARBELL_CHALLENGE,
+    configurationId: GIANT_BARBELL_CONFIGURATION_ID,
+    bossDefeated: result.status === 'won' && result.bossHealth <= 0,
+    noDamage: replayVersion === BOSS_ENCOUNTER_REPLAY_VERSION
+      && result.playerHealth === GIANT_BARBELL_STARTING_HEALTH,
+  } as const;
+}
 
 export interface GiantBarbellChallengeClaims {
   v: 1;

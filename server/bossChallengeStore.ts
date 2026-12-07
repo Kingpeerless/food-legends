@@ -1,11 +1,21 @@
 declare const process: { env: Record<string, string | undefined> };
 import { neon } from '@neondatabase/serverless';
+import {
+  BOSS_ENCOUNTER_REPLAY_VERSION,
+  GIANT_BARBELL_CHALLENGE,
+  GIANT_BARBELL_STARTING_HEALTH,
+} from '../src/game/simulation/bossEncounter.ts';
+import { GIANT_BARBELL_CONFIGURATION_ID } from './bossChallenge.ts';
 export type ChallengeClaimResult = { claimed: true; attempts: number } | { claimed: false; reason: 'not_found' | 'expired' | 'consumed' | 'busy' | 'attempt_limit' | 'locked' };
 export interface VerifiedBossRunResult {
   ticks: number;
   playerHealth: number;
   phase: number;
   replayVersion: number;
+  challenge: typeof GIANT_BARBELL_CHALLENGE;
+  configurationId: typeof GIANT_BARBELL_CONFIGURATION_ID;
+  bossDefeated: boolean;
+  noDamage: boolean;
 }
 export interface VerifiedLeaderboardEntry {
   rank: number;
@@ -53,12 +63,16 @@ export async function claimChallenge(id: string, token: string, walletAddress: s
   if (row.status==='processing') return {claimed:false,reason:'busy'};
   return {claimed:false,reason:'locked'};
 }
-function isValidVerifiedRun(value: VerifiedBossRunResult | undefined): value is VerifiedBossRunResult {
+export function isValidVerifiedRun(value: VerifiedBossRunResult | undefined): value is VerifiedBossRunResult {
   return !!value
     && Number.isInteger(value.ticks) && value.ticks >= 1 && value.ticks <= 7200
-    && Number.isInteger(value.playerHealth) && value.playerHealth > 0
+    && Number.isInteger(value.playerHealth) && value.playerHealth > 0 && value.playerHealth <= GIANT_BARBELL_STARTING_HEALTH
     && Number.isInteger(value.phase) && value.phase >= 1 && value.phase <= 2
-    && Number.isInteger(value.replayVersion) && value.replayVersion > 0;
+    && value.replayVersion === BOSS_ENCOUNTER_REPLAY_VERSION
+    && value.challenge === GIANT_BARBELL_CHALLENGE
+    && value.configurationId === GIANT_BARBELL_CONFIGURATION_ID
+    && value.bossDefeated === true
+    && value.noDamage === (value.playerHealth === GIANT_BARBELL_STARTING_HEALTH);
 }
 
 export async function finishChallenge(
@@ -91,13 +105,15 @@ export async function finishChallenge(
     ),
     recorded AS (
       INSERT INTO public.boss_verified_runs
-        (challenge_id, wallet_address, ticks, player_health, phase, replay_version)
-      SELECT challenge_id, wallet_address, $2, $3, $4, $5
+        (challenge_id, wallet_address, ticks, player_health, phase, replay_version,
+         challenge, configuration_id, boss_defeated, no_damage)
+      SELECT challenge_id, wallet_address, $2, $3, $4, $5, $6, $7, $8, $9
       FROM consumed
       RETURNING challenge_id
     )
     SELECT EXISTS (SELECT 1 FROM consumed) AND EXISTS (SELECT 1 FROM recorded) AS completed`,
-    [id, verifiedRun.ticks, verifiedRun.playerHealth, verifiedRun.phase, verifiedRun.replayVersion],
+    [id, verifiedRun.ticks, verifiedRun.playerHealth, verifiedRun.phase, verifiedRun.replayVersion,
+      verifiedRun.challenge, verifiedRun.configurationId, verifiedRun.bossDefeated, verifiedRun.noDamage],
   ) as Array<{ completed: boolean }>;
   return rows.length > 0 && rows[0].completed === true;
 }

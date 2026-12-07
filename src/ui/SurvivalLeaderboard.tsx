@@ -46,6 +46,6 @@ export default function SurvivalLeaderboard() {
             </span>
             <b>{entry.score.toLocaleString()}</b>
         </li>)}</ol>}
-        <p className="survival-board-note">Wallet-signed submissions · gameplay scores are self-reported</p>
+        <p className="survival-board-note">Wallet-signed, self-reported gameplay scores · not verified runs or NFT eligibility</p>
     </section>;
 }

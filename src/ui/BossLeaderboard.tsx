@@ -91,7 +91,7 @@ export default function BossLeaderboard() {
                     <span className="boss-board-health">{entry.playerHealth} HP</span>
                 </li>)}
             </ol>}
-            <p className="boss-board-note">Best run per wallet · fastest clear first</p>
+            <p className="boss-board-note">Server-verified Giant Barbell replays · separate from Survival scores · fastest clear first</p>
         </section>}
     </div>;
 }

@@ -24,6 +24,7 @@ const BOSS_WIDTH = 83;
 const BOSS_HEIGHT = 172;
 const BOSS_MAX_HEALTH = chapters[0].hp;
 const PLAYER_MAX_HEALTH = heroes.burger.hp + difficulty.arcade.health;
+export const GIANT_BARBELL_STARTING_HEALTH = PLAYER_MAX_HEALTH;
 const PLAYER_GROUND_SPEED = 325;
 const PLAYER_AIR_SPEED = 303;
 const PLAYER_DAMAGE_INVULNERABILITY = 1.05;

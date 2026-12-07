@@ -4,6 +4,7 @@ import {
   BOSS_ENCOUNTER_MAX_TICKS,
   BOSS_ENCOUNTER_REPLAY_VERSION,
   GIANT_BARBELL_CHALLENGE,
+  GIANT_BARBELL_STARTING_HEALTH,
   simulateGiantBarbellEncounter,
 } from '../src/game/simulation/bossEncounter.ts';
 
@@ -52,11 +53,16 @@ test('replay inputs are strictly validated and bounded', () => {
     { move: 0, jump: false, fire: true, bossHealth: 0 },
   ])).status, 'invalid');
   assert.equal(simulateGiantBarbellEncounter(replay([])).status, 'invalid');
+  assert.equal(simulateGiantBarbellEncounter({ ...replay([{ move: 0, jump: false, fire: false }]), version: 2 }).status, 'invalid');
   assert.equal(simulateGiantBarbellEncounter(replay(
     Array.from({ length: BOSS_ENCOUNTER_MAX_TICKS + 1 }, () => ({
       move: 0, jump: false, fire: false,
     })),
   )).status, 'invalid');
+});
+
+test('replay v1 uses the fixed authoritative starting health for no-damage derivation', () => {
+  assert.equal(GIANT_BARBELL_STARTING_HEALTH, 100);
 });
 
 test('an idle replay cannot claim a boss victory', () => {

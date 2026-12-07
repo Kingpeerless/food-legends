@@ -4,10 +4,11 @@ import { privateKeyToAccount } from 'viem/accounts';
 import issueHandler from '../api/boss-challenge.ts';
 import verifyHandler from '../api/boss-challenge-verify.ts';
 import leaderboardHandler from '../api/boss-leaderboard.ts';
-import { setChallengeStoreAdapterForTests, persistIssuedChallenge } from '../server/bossChallengeStore.ts';
+import { setChallengeStoreAdapterForTests, persistIssuedChallenge, isValidVerifiedRun } from '../server/bossChallengeStore.ts';
 import {
   GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
   getWalletChallengeMessage,
+  deriveBossAchievementFields,
   issueGiantBarbellChallenge,
   normalizeWalletAddress,
   verifyGiantBarbellChallengeToken,
@@ -27,13 +28,14 @@ function setSecret(value = SECRET) {
 
 test.afterEach(() => setChallengeStoreAdapterForTests(null));
 
-function useMemoryChallengeStore() {
+function useMemoryChallengeStore(options = {}) {
   const rows = new Map();
   setChallengeStoreAdapterForTests({
     async persistIssuedChallenge(id, token, walletAddress, issuedAt, expiresAt) {
       rows.set(id, { token, walletAddress, issuedAt, expiresAt, status: 'issued', attempts: 0 });
     },
     async claimChallenge(id, token, walletAddress) {
+      if (options.failOn === 'claimChallenge') throw new Error('simulated storage failure');
       const row = rows.get(id);
       if (!row || row.token !== token || row.walletAddress !== walletAddress) return { claimed: false, reason: 'not_found' };
       if (row.expiresAt * 1000 <= Date.now()) return { claimed: false, reason: 'expired' };
@@ -45,6 +47,7 @@ function useMemoryChallengeStore() {
       return { claimed: true, attempts: row.attempts };
     },
     async finishChallenge(id, succeeded, verifiedRun) {
+      if (options.failOn === 'finishChallenge') throw new Error('simulated storage failure');
       const row = rows.get(id);
       if (!row || row.status !== 'processing') return false;
       row.status = succeeded ? 'consumed' : row.attempts >= 5 ? 'locked' : 'issued';
@@ -217,6 +220,28 @@ test('verification rejects a valid signature from a different wallet', async () 
   }
 });
 
+test('verification rejects an invalid wallet signature', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const rows = useMemoryChallengeStore();
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+    const validSignature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+    const badSignature = `${validSignature.slice(0, -1)}${validSignature.endsWith('0') ? '1' : '0'}`;
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token,
+      walletSignature: badSignature,
+      replay: { version: 1, challenge: GIANT_BARBELL_CHALLENGE, frames: [{ move: 0, jump: false, fire: false }] },
+    }));
+    assert.ok(response.status === 401 || response.status === 403);
+    assert.notEqual(rows.get(challenge.challengeId).status, 'consumed');
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
 test('verification endpoint derives the win from replayed inputs', async () => {
   const previous = process.env.BOSS_CHALLENGE_SECRET;
   try {
@@ -246,6 +271,9 @@ test('verification endpoint derives the win from replayed inputs', async () => {
     assert.equal(result.verified, true);
     assert.equal(result.result.status, 'won');
     assert.ok(result.result.playerHealth > 0);
+    assert.equal(result.bossDefeated, true);
+    assert.equal(result.noDamage, false);
+    assert.equal(result.flawlessFighterEligible, false);
     const storedChallenge = rows.get(challenge.challengeId);
     assert.equal(storedChallenge.status, 'consumed');
     assert.deepEqual(
@@ -254,6 +282,10 @@ test('verification endpoint derives the win from replayed inputs', async () => {
         playerHealth: storedChallenge.verifiedRun.playerHealth,
         phase: storedChallenge.verifiedRun.phase,
         replayVersion: storedChallenge.verifiedRun.replayVersion,
+        challenge: storedChallenge.verifiedRun.challenge,
+        configurationId: storedChallenge.verifiedRun.configurationId,
+        bossDefeated: storedChallenge.verifiedRun.bossDefeated,
+        noDamage: storedChallenge.verifiedRun.noDamage,
         walletAddress: storedChallenge.verifiedRun.walletAddress,
       },
       {
@@ -261,6 +293,10 @@ test('verification endpoint derives the win from replayed inputs', async () => {
         playerHealth: result.result.playerHealth,
         phase: result.result.phase,
         replayVersion: BOSS_ENCOUNTER_REPLAY_VERSION,
+        challenge: GIANT_BARBELL_CHALLENGE,
+        configurationId: 'burger-standard-arcade-no-upgrades-flat-v1',
+        bossDefeated: true,
+        noDamage: false,
         walletAddress: account.address.toLowerCase(),
       },
     );
@@ -273,6 +309,137 @@ test('verification endpoint derives the win from replayed inputs', async () => {
     const replayed = await verifyHandler.fetch(request('POST', { challengeToken: challenge.token, walletSignature, replay }));
     assert.equal(replayed.status, 409);
     assert.equal((await replayed.json()).error, 'challenge_already_used');
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('server derivation marks a full-health replay-v1 victory eligible', () => {
+  const derived = deriveBossAchievementFields({
+    status: 'won', reason: 'boss_defeated', ticks: 900, bossHealth: 0, playerHealth: 100, phase: 2,
+  }, 1);
+  assert.deepEqual(derived, {
+    challenge: GIANT_BARBELL_CHALLENGE,
+    configurationId: 'burger-standard-arcade-no-upgrades-flat-v1',
+    bossDefeated: true,
+    noDamage: true,
+  });
+  assert.equal(derived.bossDefeated && derived.noDamage, true);
+});
+
+test('verified-run write validation requires explicit supported achievement fields', () => {
+  const valid = {
+    ticks: 900,
+    playerHealth: 100,
+    phase: 2,
+    replayVersion: 1,
+    challenge: GIANT_BARBELL_CHALLENGE,
+    configurationId: 'burger-standard-arcade-no-upgrades-flat-v1',
+    bossDefeated: true,
+    noDamage: true,
+  };
+  assert.equal(isValidVerifiedRun(valid), true);
+  assert.equal(isValidVerifiedRun({ ...valid, noDamage: false }), false);
+  assert.equal(isValidVerifiedRun({ ...valid, replayVersion: 2 }), false);
+  assert.equal(isValidVerifiedRun({ ...valid, challenge: undefined }), false);
+  assert.equal(isValidVerifiedRun(undefined), false);
+});
+
+test('achievement derivation rejects damage, losses, zero health, and unknown versions', () => {
+  const base = { status: 'won', reason: 'boss_defeated', ticks: 900, bossHealth: 0, playerHealth: 100, phase: 2 };
+  assert.equal(deriveBossAchievementFields({ ...base, playerHealth: 75 }, 1).noDamage, false);
+  assert.equal(deriveBossAchievementFields({ ...base, status: 'lost', playerHealth: 100 }, 1).bossDefeated, false);
+  assert.equal(deriveBossAchievementFields({ ...base, playerHealth: 0 }, 1).noDamage, false);
+  assert.equal(deriveBossAchievementFields(base, 2).noDamage, false);
+});
+
+test('client achievement flags are rejected and never trusted', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    useMemoryChallengeStore();
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    const signature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token,
+      walletSignature: signature,
+      replay: { version: 1, challenge: GIANT_BARBELL_CHALLENGE, frames: [{ move: 0, jump: false, fire: false }], no_damage: true },
+      boss_defeated: true,
+      no_damage: true,
+    }));
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'invalid_request_shape');
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('expired stored challenges cannot be verified', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  const rows = useMemoryChallengeStore();
+  try {
+    setSecret();
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+    rows.get(challenge.challengeId).expiresAt = Math.floor(Date.now() / 1000) - 1;
+    const signature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+    const response = await verifyHandler.fetch(request('POST', {
+      challengeToken: challenge.token, walletSignature: signature,
+      replay: { version: 1, challenge: GIANT_BARBELL_CHALLENGE, frames: [{ move: 0, jump: false, fire: false }] },
+    }));
+    assert.equal(response.status, 401);
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('failed and zero-health replays do not create verified runs', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const rows = useMemoryChallengeStore();
+    for (const frames of [
+      Array.from({ length: 1200 }, () => ({ move: 0, jump: false, fire: false })),
+      Array.from({ length: 7200 }, () => ({ move: 0, jump: false, fire: false })),
+    ]) {
+      const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+      await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+      const signature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+      const response = await verifyHandler.fetch(request('POST', {
+        challengeToken: challenge.token, walletSignature: signature,
+        replay: { version: 1, challenge: GIANT_BARBELL_CHALLENGE, frames },
+      }));
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).verified, false);
+      assert.equal(rows.get(challenge.challengeId).verifiedRun, undefined);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
+    else process.env.BOSS_CHALLENGE_SECRET = previous;
+  }
+});
+
+test('database failures claiming or atomically persisting a run return unavailable', async () => {
+  const previous = process.env.BOSS_CHALLENGE_SECRET;
+  try {
+    setSecret();
+    const challenge = await issueGiantBarbellChallenge(SECRET, account.address);
+    const signature = await account.signMessage({ message: getWalletChallengeMessage(challenge.token) });
+    const payload = {
+      challengeToken: challenge.token,
+      walletSignature: signature,
+      replay: { version: 1, challenge: GIANT_BARBELL_CHALLENGE, frames: Array.from({ length: 1400 }, (_, t) => ({ move: t % 240 < 120 ? 1 : -1, jump: t % 90 < 7, fire: true })) },
+    };
+    for (const failingMethod of ['claimChallenge', 'finishChallenge']) {
+      useMemoryChallengeStore({ failOn: failingMethod });
+      await persistIssuedChallenge(challenge.challengeId, challenge.token, challenge.walletAddress, challenge.issuedAt, challenge.expiresAt);
+      const response = await verifyHandler.fetch(request('POST', payload));
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).error, 'challenge_service_unavailable');
+    }
   } finally {
     if (previous === undefined) delete process.env.BOSS_CHALLENGE_SECRET;
     else process.env.BOSS_CHALLENGE_SECRET = previous;

@@ -12,7 +12,8 @@ import { createMusic } from './music.ts';
 import { fireDelay, reachBonus, weapons, type Weapon } from './arsenal.ts';
 import { interior, chapterBoss, warningLane } from './chapterArt.ts';
 import { bossTiming } from './bossTiming.ts';
-import { bossDamage, enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
+import { enemyHealth, playerShotDamage, receivedDamage } from './combatDamage.ts';
+import { resolveEnemyHit } from './simulation/combat.ts';
 import { spawnFallingSpecialImpactVisual, spawnMuzzleFlashVisual, updateFallingSpecialVisual } from './combatSpecialVisuals.ts';
 import { recordChapterCompletion, recordMainBossVictory } from '../state/achievements.ts';
 import { createFoodCoinVisual, drawBossGuardVisual, drawEnemyHealthBar, drawShieldVisual, enemyHitStyle, spawnFeedbackPuff, spawnFeedbackRing, spawnFeedbackText, updateFeedbackParticles, type FeedbackParticle } from './combatFeedback.ts';
@@ -347,17 +348,21 @@ export function createCityScene(app:Application,stage:Stage){
  function hurtEnemy(e:Enemy,damage:number,impactX=e.x,impactY=e.y-stats[e.type].h*.49){
   if(store.get().gameMode==='survival'&&store.get().mode!=='play')return;
   if(e.type==='boss'&&x<routes[zone].left+2)return;
-  const incomingDamage=damage;
-  damage=bossDamage(damage,{isBoss:e.type==='boss',isMiniBoss:isMini(),difficulty:store.get().difficulty,recovery:e.recovery});
-  const guardedHit=damage<incomingDamage;
+  const hit=resolveEnemyHit({
+   health:e.hp,damage,isBoss:e.type==='boss',isMiniBoss:isMini(),
+   difficulty:store.get().difficulty,recovery:e.recovery,phase:bossPhase,
+   phaseTransitionThreshold:maxEnemy(e.type)*.5,
+  });
+  damage=hit.appliedDamage;
+  const guardedHit=hit.guarded;
   const hitStyle=enemyHitStyle(e.type==='boss',guardedHit);
-  e.hp-=damage;e.flash=hitStyle.flashDuration;e.body.tint=hitStyle.tint;paintEnemy(e);
+  e.hp=hit.health;e.flash=hitStyle.flashDuration;e.body.tint=hitStyle.tint;paintEnemy(e);
   puff(impactX,impactY,hitStyle.particleColor,hitStyle.particleCount,hitStyle.particleForce);
   if(e.type==='boss')ring(impactX,impactY,hitStyle.ringColor,hitStyle.ringRadius,hitStyle.ringLife);
   sound(205,90,.075,'triangle',.034);
   if(e.type==='boss'){
-   if(!isMini()&&bossPhase===1&&e.hp<=maxEnemy(e.type)*.5&&e.hp>0){
-    bossPhase=2;e.warn=0;e.dash=0;e.wait=1.12;e.recovery=.9;e.pattern=attacks().length-1;
+   if(hit.phaseChanged){
+    bossPhase=hit.phase;e.warn=0;e.dash=0;e.wait=1.12;e.recovery=.9;e.pattern=attacks().length-1;
     store.patch({bossPhase,bossWarning:''});
     event('combat_boss_phase_changed',{phase:2});notice('PHASE 2  ·  '+chapter.phase,2.1);relay(radioBoss[chapterIndex][2]);
     ring(e.x,e.y-68,0xffad84,103,.68);sound(75,185,.44,'triangle',.09);

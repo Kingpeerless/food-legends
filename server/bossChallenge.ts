@@ -19,6 +19,7 @@ export interface GiantBarbellChallengeClaims {
   v: 1;
   challengeId: string;
   challenge: typeof GIANT_BARBELL_CHALLENGE;
+  walletAddress: string;
   issuedAt: number;
   expiresAt: number;
   replayVersion: typeof BOSS_ENCOUNTER_REPLAY_VERSION;
@@ -28,6 +29,7 @@ export interface GiantBarbellChallengeClaims {
 export interface IssuedGiantBarbellChallenge {
   challengeId: string;
   challenge: typeof GIANT_BARBELL_CHALLENGE;
+  walletAddress: string;
   token: string;
   issuedAt: number;
   expiresAt: number;
@@ -46,6 +48,25 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 
 function hasStrongSecret(secret: unknown): secret is string {
   return typeof secret === 'string' && encoder.encode(secret).byteLength >= 32;
+}
+
+export function normalizeWalletAddress(value: unknown): string | null {
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(value)) return null;
+  const normalized = value.toLowerCase();
+  return normalized === '0x0000000000000000000000000000000000000000' ? null : normalized;
+}
+
+/** Canonical EIP-191 personal_sign message. It authorizes no transaction. */
+export function getWalletChallengeMessage(token: string): string {
+  return [
+    'FOOD LEGENDS - GIANT BARBELL CHALLENGE',
+    '',
+    'Sign this message to prove ownership of the wallet for this challenge.',
+    'This is an off-chain signature and does not authorize a transaction.',
+    '',
+    'Challenge token:',
+    token,
+  ].join('\\n');
 }
 
 function encodeBase64Url(bytes: Uint8Array): string {
@@ -114,9 +135,12 @@ function matchesCanonicalConfiguration(value: unknown): boolean {
 
 export async function issueGiantBarbellChallenge(
   secret: string,
+  walletAddress: string,
   nowMilliseconds = Date.now(),
 ): Promise<IssuedGiantBarbellChallenge> {
+  const normalizedWallet = normalizeWalletAddress(walletAddress);
   if (!hasStrongSecret(secret)) throw new Error('BOSS_CHALLENGE_SECRET must contain at least 32 bytes');
+  if (!normalizedWallet) throw new TypeError('A valid EVM wallet address is required');
   if (!Number.isFinite(nowMilliseconds) || nowMilliseconds < 0) throw new RangeError('Invalid challenge issue time');
 
   const issuedAt = Math.floor(nowMilliseconds / 1000);
@@ -124,6 +148,7 @@ export async function issueGiantBarbellChallenge(
     v: 1,
     challengeId: globalThis.crypto.randomUUID(),
     challenge: GIANT_BARBELL_CHALLENGE,
+    walletAddress: normalizedWallet,
     issuedAt,
     expiresAt: issuedAt + GIANT_BARBELL_CHALLENGE_TTL_SECONDS,
     replayVersion: BOSS_ENCOUNTER_REPLAY_VERSION,
@@ -135,6 +160,7 @@ export async function issueGiantBarbellChallenge(
   return {
     challengeId: claims.challengeId,
     challenge: claims.challenge,
+    walletAddress: claims.walletAddress,
     token,
     issuedAt: claims.issuedAt,
     expiresAt: claims.expiresAt,
@@ -143,10 +169,7 @@ export async function issueGiantBarbellChallenge(
   };
 }
 
-/**
- * Tokens are stateless and reusable until expiry. Single-use consumption requires
- * a persistent nonce store or a replay-protected on-chain claim nonce.
- */
+/** The token binds the canonical challenge configuration and wallet address. */
 export async function verifyGiantBarbellChallengeToken(
   token: unknown,
   secret: string,
@@ -154,7 +177,7 @@ export async function verifyGiantBarbellChallengeToken(
 ): Promise<GiantBarbellChallengeClaims | null> {
   if (!hasStrongSecret(secret)
     || typeof token !== 'string'
-    || token.length > 2048
+    || token.length > 4096
     || !Number.isFinite(nowMilliseconds)
     || nowMilliseconds < 0) return null;
 
@@ -174,12 +197,13 @@ export async function verifyGiantBarbellChallengeToken(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
   const claims = parsed as Record<string, unknown>;
-  if (!hasExactKeys(claims, ['v', 'challengeId', 'challenge', 'issuedAt', 'expiresAt', 'replayVersion', 'configuration'])) return null;
+  if (!hasExactKeys(claims, ['v', 'challengeId', 'challenge', 'walletAddress', 'issuedAt', 'expiresAt', 'replayVersion', 'configuration'])) return null;
   if (claims.v !== 1
     || claims.challenge !== GIANT_BARBELL_CHALLENGE
     || claims.replayVersion !== BOSS_ENCOUNTER_REPLAY_VERSION
     || typeof claims.challengeId !== 'string'
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(claims.challengeId)
+    || normalizeWalletAddress(claims.walletAddress) !== claims.walletAddress
     || !Number.isInteger(claims.issuedAt)
     || !Number.isInteger(claims.expiresAt)
     || !matchesCanonicalConfiguration(claims.configuration)) return null;
